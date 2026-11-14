@@ -118,13 +118,13 @@ sh /root/install-warp-alpine.sh remove   # 卸载
 | `alpn` | `["h3"]` | 必须与伪装域名真实支持的协议一致 |
 | `zero-rtt` | `true` | QUIC 0-RTT 首包即数据 |
 | `congestion-control` | `bbr` | `bbr3` 在 0.4.x 尚未实现，写了会 warn 并回退 BBR |
-| `initial-mtu` / `min-mtu` | `1400` / `1200` | `min-mtu` 取 QUIC 安全下限；设成 1380 这类高值会在 PPPoE/隧道/移动网下黑洞 |
+| `initial-mtu` / `min-mtu` | `1400` / `1280` | `initial-mtu` 是探测起点；`min-mtu` 取 IPv6 链路最小 MTU（RFC 8200 硬性 1280），同时是黑洞触发后的回落目标 |
 | `mtu-discovery` | `true` | 实测可从 1400 自动探测升到 1426 |
-| `blackhole-detection` / `blackhole-threshold` | `true` / `30` | 保留黑洞检测但提高阈值，兼顾丢包网络误判与真实 MTU 回落 |
-| `max-concurrent-*-streams` | `100` | 默认 1000 在小内存机上会耗尽内存 |
-| `stream-receive-window` | `1048576` | 单流接收窗口，默认 5MB 过大 |
-| `receive-window` / `send-window` | `8388608` | 连接级窗口上限，防止单连接最坏缓冲达到 GB 级 |
-| `log-level` | `warn` | `info` 会为每个请求打一行 stats，长期刷屏 |
+| `blackhole-detection` / `blackhole-threshold` | `false` / `20` | 高丢包网络下关掉，避免误判后把 MTU 砸回 `min-mtu`，导致 datagram 模式大 UDP 包静默丢 |
+| `max-concurrent-*-streams` | `400` | 每条代理请求/UDP 关联占 1 条 bidi 流，所以这就是单连接并发会话上限。100 对浏览器偏紧，超了会卡在 `open_bi` |
+| `stream-receive-window` | `1572864` | 单流接收窗口。1.5 MB 在 200 ms RTT 下约 63 Mbps 单流上限 |
+| `receive-window` / `send-window` | `6291456` / `8388608` | 连接级窗口上限。**这才是内存硬顶**——设了它以后缓冲不再随流数线性增长，所以流数可以放心放大 |
+| `log-level` | `info` | 初期排障必需：`rtt` / `packet_loss_rate` / `mtu` / `zero rtt accepted` 全是 INFO 级。稳定后可降回 `warn`（记得配日志轮转） |
 
 > 💡 **为什么没开 `user-store` / `restful-api`**：前者会在启动时用存档里的旧密码覆盖 `quic-manager` 菜单刚改的新密码，造成「改完重启又变回去」；后者需在双文件中各占 `127.0.0.1:9090`，会让 `switch-quic` 切换时偶发 bind 冲突，且本项目未提供 API 管理入口。
 
@@ -373,6 +373,26 @@ singbox-remove                          # 单独卸载 sing-box
 </details>
 
 <details>
+<summary><b><code>socks</code> 模式下 UDP 流量会走 WARP 吗？</b></summary>
+
+**不会。** 这一点必须说清楚，否则很容易误判：
+
+- WARP 的 H3 Proxy 模式建立在 plain CONNECT 之上，那是**字节流**隧道，天生装不了数据报
+- `warp-go` 的 SOCKS5 `UDP ASSOCIATE` 实现里明确写着：UDP 报文**不经过 WARP 隧道**，直接从本机协议栈发出（源码 `tunnel/udp.go` 头注释）
+- 因此 `socks` 模式的实际行为是：**TCP 走 WARP 出口，UDP 走 VPS 本机出口**
+- 更糟的是，部分环境下这个本地中继本身也不通（实测 `UDP ASSOCIATE` 返回成功、端口也绑定了，但发出的数据报永远收不到回包），表现就是 ShadowQuic 日志里 `Outbound unavailable` 卡 10 秒后超时
+
+**实际影响**：`socks` 模式下只有 TCP 类应用（网页、SSH、API）能真正换落地 IP；DNS、QUIC/HTTP3、游戏、语音这类 UDP 流量要么回落到本机 IP，要么直接失败。
+
+**怎么办**：
+
+- 只需要换 TCP 落地 IP（解锁流媒体、访问区域限定网站）→ `socks` 模式够用
+- 需要 UDP 也走 WARP → 本项目做不到，得换 Connect-IP 方案（TUN 设备 + WARP 的 IP 模式），或改用 sing-box 的 wireguard 出站接 WARP
+- 只想要 UDP 通、不在乎落地 IP → 用 `direct` 模式，UDP 直连正常（实测 DNS 往返正常）
+
+</details>
+
+<details>
 <summary><b>会不会把同机别的 shadowquic 杀掉？</b></summary>
 
 不会。本项目用 `/etc/shadowquic/.managed-by-warp-go` 标记判定归属：
@@ -426,7 +446,33 @@ singbox-remove                          # 单独卸载 sing-box
 
 ## 📜 更新记录
 
-### 2026-11-11 — ShadowQuic 配置同步至 0.4.x 最佳实践
+### 2026-11-14 — 配置参数二轮调优 + `socks` 模式 UDP 行为澄清
+
+> 核心变化：**参数从「能连通」升级到「敢长期跑」**。已部署机器需手动应用（重跑脚本不会覆盖已有配置）。
+
+- 🔌 `blackhole-detection` `true` → **`false`**（阈值 30 → 20）：高丢包网络下黑洞误判会把 MTU 砸回下限，`over-stream: false` 时大 UDP 包直接静默丢
+- 📏 `min-mtu` `1200` → **`1280`**：1200 对 IPv6 无意义（RFC 8200 链路下限就是 1280），且它是黑洞回落目标，设太低等于自断大包
+- 🚀 `max-concurrent-*-streams` `100` → **`400`**：这个值等于单连接并发会话上限，100 会让浏览器卡在 `open_bi` 排队
+- 📊 `stream-receive-window` `1 MB` → **`1.5 MB`**：1 MB 在 200 ms RTT 下单流只有约 42 Mbps
+- 🎚 `receive-window` `8 MB` → **`6 MB`**、`send-window` 保持 `8 MB`：`receive-window` 才是内存硬顶，设了它流数可放心放大
+- 🔍 `log-level` `warn` → **`info`**：`rtt` / `packet_loss_rate` / `mtu` 全是 INFO 级，`warn` 下排障等于蒙眼。**务必配日志轮转**，否则会写满磁盘
+- 🧠 新增 FAQ 澄清：**`socks` 模式下 UDP 不走 WARP**（warp-go 的 UDP ASSOCIATE 是本地直出，且实测中继不通），只有 TCP 会换落地 IP
+- 🧪 双配置真机验证：两份 YAML 均通过 `shadowquic 0.4.10` 解析；`direct` 模式 TCP + UDP 端到端全通
+
+<details>
+<summary><b>📚 详细说明与历史版本</b></summary>
+
+<br>
+
+**2026-11-14 详细**
+
+- 🔌 **黑洞检测为什么改回默认**：`blackhole-detection: true` 时检测到黑洞会把 MTU 重置为 `min-mtu`。高丢包线路上误判很常见，一回落就影响 `over-stream: false` 的 datagram 大包（官方 issue #4 作者原话：*particularly harmful for udp over datagram*）。官方文档也建议高丢包网络关掉
+- 📏 **`min-mtu` 为什么是 1280**：它有两个身份——MTU 探测下限、黑洞回落目标。IPv6 链路最小 MTU 由 RFC 8200 硬性规定为 1280，设 1200 对 v6 客户端毫无收益，对 v4 也只是让回落更痛
+- 🚀 **流数为什么能放大**：`max-concurrent-bidi-streams` 是会话上限，但内存上限由 `receive-window` 单独控制。没设 `receive-window` 时才是最坏 `流数 × stream-receive-window`（默认 1000 × 5 MB）；一旦设了，两者解耦
+- 🧠 **`socks` 模式 UDP 的真实行为**：`warp-go` 源码 `tunnel/udp.go` 头注释写明 UDP here does NOT go through the WARP tunnel —— H3 Proxy 基于 plain CONNECT，只能承载字节流；WARP 自身只在 Connect-IP 模式（需 TUN 设备）代理 UDP。真机实测 `UDP ASSOCIATE` 返回 `rep=0` 且端口确实绑定，但发出的 DNS 查询永远收不到回包，ShadowQuic 侧表现为 10 秒后 `Outbound unavailable`
+- 🧪 **验证方法**：临时把两份 YAML 的 1443 改到 15443/15444 起临时实例，各自配一个 SOCKS5 客户端做代理，`curl --proxy socks5h://` 校验出口 IP，再用 SOCKS5 UDP ASSOCIATE + DNS 查询校验 UDP 通路。`--socks5-hostname` 在部分 curl 版本会绕开代理直连，必须用 `--proxy socks5h://` 才能验证真实链路
+
+**2026-11-11 — ShadowQuic 配置同步至 0.4.x 最佳实践**
 
 > 核心变化：**配置结构与「能连通」的调优参数**。已部署机器需手动应用（见上方 FAQ）。
 
@@ -438,11 +484,6 @@ singbox-remove                          # 单独卸载 sing-box
 - 💾 小内存机保护：`max-concurrent-*-streams` 100、`stream-receive-window` 1 MB、`receive/send-window` 8 MB
 - ✨ `direct` 出站新增 `dns-strategy: prefer-ipv4` 与 `tcp-keep-alive: true`
 - 🚫 刻意不启用 `user-store`（旧密码覆盖新密码）与 `restful-api`（双文件争抢 `127.0.0.1:9090`）
-
-<details>
-<summary><b>📚 详细说明与历史版本</b></summary>
-
-<br>
 
 **2026-11-11 详细**
 

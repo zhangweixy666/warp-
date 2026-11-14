@@ -330,16 +330,16 @@ inbounds:
     congestion-control: bbr
     gso: true
     mtu-discovery: true
-    # 保留黑洞检测但提高阈值，避免丢包网络误判；min-mtu 取 QUIC 安全下限
-    blackhole-detection: true
-    blackhole-threshold: 30
+    # 高丢包网络：关掉黑洞检测，避免 MTU 被砸回 min-mtu 后 datagram 大包全丢
+    blackhole-detection: false
+    blackhole-threshold: 20
     initial-mtu: 1400
-    min-mtu: 1200
-    # 小内存机（128MB 级）限制缓冲，默认 1000 流 x 5MB 会 OOM
-    max-concurrent-bidi-streams: 100
-    max-concurrent-uni-streams: 100
-    stream-receive-window: 1048576
-    receive-window: 8388608
+    min-mtu: 1280
+    # 内存硬顶靠 receive-window，流数可放心放大；400 条并发会话才够浏览器用
+    max-concurrent-bidi-streams: 400
+    max-concurrent-uni-streams: 400
+    stream-receive-window: 1572864
+    receive-window: 6291456
     send-window: 8388608
 outbounds:
   - tag: direct-out
@@ -348,7 +348,7 @@ outbounds:
     tcp-keep-alive: true
 router:
   default-outbound: direct-out
-log-level: warn
+log-level: info
 YAML
     cat > /etc/shadowquic/server-socks.yaml << 'YAML'
 # ShadowQuic v0.4.x 服务端配置（经 WARP SOCKS5 出站）
@@ -371,16 +371,16 @@ inbounds:
     congestion-control: bbr
     gso: true
     mtu-discovery: true
-    # 保留黑洞检测但提高阈值，避免丢包网络误判；min-mtu 取 QUIC 安全下限
-    blackhole-detection: true
-    blackhole-threshold: 30
+    # 高丢包网络：关掉黑洞检测，避免 MTU 被砸回 min-mtu 后 datagram 大包全丢
+    blackhole-detection: false
+    blackhole-threshold: 20
     initial-mtu: 1400
-    min-mtu: 1200
-    # 小内存机（128MB 级）限制缓冲，默认 1000 流 x 5MB 会 OOM
-    max-concurrent-bidi-streams: 100
-    max-concurrent-uni-streams: 100
-    stream-receive-window: 1048576
-    receive-window: 8388608
+    min-mtu: 1280
+    # 内存硬顶靠 receive-window，流数可放心放大；400 条并发会话才够浏览器用
+    max-concurrent-bidi-streams: 400
+    max-concurrent-uni-streams: 400
+    stream-receive-window: 1572864
+    receive-window: 6291456
     send-window: 8388608
 outbounds:
   - tag: warp-out
@@ -388,7 +388,7 @@ outbounds:
     addr: "127.0.0.1:1080"
 router:
   default-outbound: warp-out
-log-level: warn
+log-level: info
 YAML
     echo "direct" > /etc/shadowquic/last-mode
     chmod 600 /etc/shadowquic/server-direct.yaml /etc/shadowquic/server-socks.yaml
