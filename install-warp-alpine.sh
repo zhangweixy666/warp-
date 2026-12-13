@@ -46,433 +46,768 @@ case "$ACTION" in
         [ -x "/usr/local/bin/$ACTION" ] || { echo "[错误] $ACTION 尚未安装，请先运行默认安装"; exit 1; }
         exec "/usr/local/bin/$ACTION"
         ;;
-    remove|uninstall)
-        # 无管理标记说明配置可能属于其他项目（如 suoha-plus），拒绝删除避免误伤
-        if [ -d /etc/shadowquic ] && [ ! -f /etc/shadowquic/.managed-by-warp-go ]; then
-            echo "[!] /etc/shadowquic 未被本仓库管理（缺少 .managed-by-warp-go 标记）"
-            echo "    可能被其他项目接管，为避免误删他人配置，已取消卸载。"
-            echo "    确认要卸载请先执行: touch /etc/shadowquic/.managed-by-warp-go"
-            exit 1
-        fi
-        rc-service shadowquic stop 2>/dev/null || true
-        rc-service warp-go stop 2>/dev/null || true
-        rc-update del shadowquic default 2>/dev/null || true
-        rc-update del warp-go default 2>/dev/null || true
-        pkill -9 -f '[/]usr/local/bin/shadowquic -c' 2>/dev/null || true
-        pkill -9 -f '[/]usr/local/bin/shadowquic-daemon.sh' 2>/dev/null || true
-        pkill -f '[/]usr/local/bin/warp -ip' 2>/dev/null || true
-        rm -f /etc/init.d/shadowquic /etc/init.d/warp-go \
-            /usr/local/bin/shadowquic /usr/local/bin/shadowquic-daemon.sh \
-            /usr/local/bin/switch-quic /usr/local/bin/quic-manager \
-            /usr/local/bin/warp /usr/local/bin/warpctl \
-            /usr/local/bin/warp-manager /usr/local/bin/sb-on \
-            /usr/local/bin/sb-off /usr/local/bin/sb-restart \
-            /usr/local/bin/warp-keepalive.sh
-        rm -rf /etc/shadowquic /opt/warp-go
-        (crontab -l 2>/dev/null | grep -v warp-keepalive | crontab -) 2>/dev/null || true
-        if [ -x /usr/local/bin/warp ] || [ -x /usr/local/bin/shadowquic ]; then
-            echo "[!] 部分程序文件未能删除，请手动检查 /usr/local/bin/"
-        else
-            echo "[✓] 已卸载 WARP + ShadowQuic"
-        fi
-        exit 0
-        ;;
-    *)
-        echo "用法: sh $0 [install|all|warp|quic|sb-on|sb-off|sb-restart|remove]"
-        echo "  install/all  安装 WARP + ShadowQuic（默认，与原版一致）"
-        echo "  warp         仅安装 WARP（SOCKS5 127.0.0.1:1080）"
-        echo "  quic         仅安装 ShadowQuic（UDP 1443）"
-        exit 2
-        ;;
+    remove|uninstall|migrate-warp) ;;
+    *) echo '用法: all|warp|quic|migrate-warp|remove|singbox-install' >&2; exit 2 ;;
 esac
+[ "$(id -u)" = 0 ] || { echo '需要 root' >&2; exit 1; }
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+if [ "$ACTION" != remove ] && [ "$ACTION" != uninstall ]; then
+    apk add --no-cache python3 py3-yaml curl ca-certificates iproute2 procps logrotate nano bash jq dialog openrc
+fi
+TMPDIR=$(mktemp -d /tmp/warp-alpine.XXXXXXXX)
+trap 'rm -rf "$TMPDIR"' EXIT
+trap 'exit 1' INT TERM HUP
+cat > "$TMPDIR/manager.py" <<'WARP_PY'
+# Managed Alpine deployment. Invoked by the bootstrap and installed commands.
+import copy, fcntl, getpass, hashlib, json, os, re, secrets, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+import yaml
 
-apk update >/dev/null 2>&1 || true
-apk add --no-cache curl jq procps bash dialog nano >/dev/null 2>&1 || true
+B = Path("/usr/local/bin")
+Q = Path("/etc/shadowquic")
+W = Path("/opt/warp-go")
+I = Path("/etc/init.d")
+L = Path("/etc/logrotate.d")
+D = Path("/var/lib/warp-alpine")
+SQ = "shadowquic"
+WG = "warp-go"
+MARK = ".managed-by-warp-go"
+MANAGED = "# managed: warp-alpine-v3"
+MODES = ("direct", "socks", "hybrid")
+PROFILES = {"small": (400, 1.5, 6, 8), "balanced": (500, 2, 8, 12), "fast": (1000, 4, 16, 24)}
+WARP_SHA = "32f8c988a0ea72913dd1c4222adfe3b2c9dbed93d0aa0243a5d9ec957aeae3a0"
+SQ_SHA = "394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630"
+ASSET = "shadowquic-x86_64-linux-musl"
 
-WARP_DIR="/opt/warp-go"
-WARP_BIN="/usr/local/bin/warp"
-WARP_PORT=1080
-WARP_DL_URL="https://github.com/zhangweixy666/warp-/releases/download/v1/warp"
-# sing-box 管理器同步源，默认跟随上游 main 分支。
-# 必须 export：singbox-install 是独立脚本，靠环境变量继承才能拿到钉版本值。
-export SINGBOX_MANAGER_REF="${SINGBOX_MANAGER_REF:-main}"
 
-# ---------- WARP ----------
-find_warp() {
-    if [ -f "$WARP_BIN" ] && [ "$(head -c 4 "$WARP_BIN" 2>/dev/null)" = "$(printf '\x7f\x45\x4c\x46')" ]; then
-        echo "[✓] warp 已就绪"; return 0
-    fi
-    for p in /root/warp /home/warp /tmp/warp; do
-        if [ -f "$p" ] && [ "$(head -c 4 "$p" 2>/dev/null)" = "$(printf '\x7f\x45\x4c\x46')" ]; then
-            cp "$p" "$WARP_BIN" && chmod +x "$WARP_BIN"; echo "[✓] 使用本地 $p"; return 0
-        fi
-    done
-    echo "[i] 下载 warp..."
-    if ! curl -fsSL --connect-timeout 5 --max-time 120 -o /tmp/warp "$WARP_DL_URL" 2>/dev/null; then
-        echo "[✗] warp 下载失败：无法连接 $WARP_DL_URL"
-        echo "     请检查到 github.com 的连通性（DNS/网络），或手动将 warp 放到 /root/warp 后重试"
-        exit 1
-    fi
-    if [ "$(head -c 4 /tmp/warp 2>/dev/null)" = "$(printf '\x7f\x45\x4c\x46')" ]; then
-        mv /tmp/warp "$WARP_BIN" && chmod +x "$WARP_BIN"; echo "[✓] warp 下载完成"
-    else
-        echo "[✗] warp 下载失败：下载内容不是有效的 ELF 可执行文件"
-        rm -f /tmp/warp
-        exit 1
-    fi
-}
+def require(ok, msg, code=1):
+    if not ok:
+        print("错误:", msg, file=sys.stderr)
+        raise SystemExit(code)
 
-reg_warp() {
-    mkdir -p "$WARP_DIR" && cd "$WARP_DIR"
-    if [ -f reg.json ] && grep -q '"id"' reg.json 2>/dev/null; then
-        echo "[✓] WARP 已注册"; return 0
-    fi
-    echo "[i] 注册 WARP..."
-    "$WARP_BIN" -reg 2>&1 | grep -v "^$" || true
-    if grep -q '"id"' reg.json 2>/dev/null; then echo "[✓] WARP 注册成功"
-    else echo "[✗] WARP 注册失败"; exit 1; fi
-}
 
-start_warp() {
-    if curl -6 -s --connect-timeout 3 https://ipv6.icanhazip.com -o /dev/null 2>/dev/null; then
-        IP_MODE="6"; echo "[✓] IPv6 网络"
-    else
-        IP_MODE="4"; echo "[✓] IPv4 网络"
-    fi
-    if pgrep -f "$WARP_BIN -ip" >/dev/null 2>&1; then
-        echo "[✓] WARP 已在运行"
-    else
-        echo "[i] 启动 WARP..."
-        cd "$WARP_DIR"; nohup "$WARP_BIN" -ip "$IP_MODE" -l "127.0.0.1:$WARP_PORT" > warp.log 2>&1 &
-        sleep 3
-        if pgrep -f "$WARP_BIN -ip" >/dev/null 2>&1; then echo "[✓] WARP 启动成功"
-        else echo "[✗] WARP 启动失败"; exit 1; fi
-    fi
-    WARP_IP=$(curl -x "socks5h://127.0.0.1:$WARP_PORT" -s --connect-timeout 5 --max-time 10 https://ipv4.icanhazip.com 2>/dev/null || echo "检测中...")
-    echo "[✓] WARP 出口 IP: $WARP_IP"
-}
+def run(*args, check=True, timeout=45, **kw):
+    return subprocess.run(list(map(str, args)), check=check, timeout=timeout, text=True, **kw)
 
-setup_warp_keepalive() {
-    cat > /usr/local/bin/warp-keepalive.sh << 'KEEP'
-#!/bin/sh
-W=/usr/local/bin/warp
-pgrep -f "$W -ip" >/dev/null 2>&1 && exit 0
+
+def out(*a, **kw):
+    return run(*a, capture_output=True, **kw).stdout.strip()
+
+
+def conf(m):
+    return Q / ("server-" + m + ".yaml")
+
+
+def mode():
+    m = (
+        (Q / "last-mode").read_text().strip()
+        if (Q / "last-mode").exists()
+        else next((i for i in MODES if conf(i).exists()), "direct")
+    )
+    require(m in MODES, "last-mode 无效", 3)
+    return m
+
+
+def atomic(path, data, perm=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            if isinstance(data, Path):
+                with data.open("rb") as src:
+                    shutil.copyfileobj(src, f)
+            else:
+                f.write(data.encode() if isinstance(data, str) else data)
+            f.flush()
+            os.fchmod(f.fileno(), perm)
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def digest(p):
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(131072), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch(url, target, expected):
+    require(re.fullmatch("[a-f0-9]{64}", expected), "无有效 SHA-256，取消安装", 5)
+    run(
+        "curl",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "-fsSL",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "8",
+        "--max-time",
+        "120",
+        url,
+        "-o",
+        target,
+        timeout=380,
+    )
+    require(digest(target) == expected, "SHA-256 不匹配: " + target.name, 5)
+
+
+def binary(service, tmp):
+    if service == WG:
+        p = B / "warp"
+        sha = WARP_SHA
+        url = "https://github.com/zhangweixy666/warp-/releases/download/v1/warp"
+    else:
+        p = B / SQ
+        tag = os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v")
+        require(
+            re.fullmatch(r"0\.4\.\d+", tag) and int(tag.split(".")[-1]) >= 15,
+            "需要 0.4.15 或更新的 0.4.x",
+            2,
+        )
+        url = f"https://github.com/spongebob888/shadowquic/releases/download/v{tag}/{ASSET}"
+        sha = SQ_SHA if tag == "0.4.15" else os.getenv("SHADOWQUIC_SHA256", "")
+        require(re.fullmatch("[a-f0-9]{64}", sha), "其他版本必须指定 SHADOWQUIC_SHA256", 5)
+    if (
+        p.is_file()
+        and digest(p) == sha
+        and os.access(p, os.X_OK)
+        and not (service == SQ and os.getenv("SHADOWQUIC_FORCE") == "1")
+    ):
+        return {}
+    target = tmp / p.name
+    fetch(url, target, sha)
+    target.chmod(0o755)
+    if service == SQ:
+        require(out(target, "-V").split()[-1] == tag, "下载版本不匹配", 5)
+    return {p: (target, 0o755)}
+
+
+def profile(ib, name):
+    require(name in PROFILES, "档位 small/balanced/fast", 2)
+    count, stream, rx, tx = PROFILES[name]
+    ib.update(
+        {
+            "max-concurrent-bidi-streams": count,
+            "max-concurrent-uni-streams": count,
+            "stream-receive-window": int(stream * 1048576),
+            "receive-window": rx * 1048576,
+            "send-window": tx * 1048576,
+        }
+    )
+
+
+def fresh():
+    ib = {
+        "tag": "sq-in",
+        "type": "shadowquic",
+        "bind-addr": "[::]:1443",
+        "users": [{"username": "u" + secrets.token_hex(4), "password": secrets.token_urlsafe(24)}],
+        "server-name": "www.bing.com",
+        "jls-upstream": {"addr": "www.bing.com:443", "rate-limit": 10000000},
+        "alpn": ["h3"],
+        "zero-rtt": True,
+        "congestion-control": "bbr",
+        "gso": True,
+        "mtu-discovery": True,
+        "blackhole-detection": False,
+        "blackhole-threshold": 20,
+        "initial-mtu": 1400,
+        "min-mtu": 1280,
+    }
+    profile(ib, os.getenv("SQ_PROFILE", "small"))
+    return {"inbounds": [ib], "log-level": "warn"}
+
+
+def inbound(c):
+    a = c.get("inbounds", [])
+    require(
+        len(a) == 1 and a[0].get("type") == "shadowquic" and a[0].get("users"),
+        "仅支持单 ShadowQUIC 入站模板",
+        3,
+    )
+    return a[0]
+
+
+def routed(base, m):
+    c = copy.deepcopy(base)
+    ib = inbound(c)
+    require(
+        not set(c.get("router") or {}) - {"default-outbound"}
+        or c.get("router", {}).get("src") == HYBRID,
+        "自定义路由需要人工补配置",
+        3,
+    )
+    direct = {
+        "type": "direct",
+        "tag": "direct-out",
+        "dns-strategy": "prefer-ipv4",
+        "tcp-keep-alive": True,
+    }
+    socks = {"type": "socks", "tag": "warp-out", "addr": "127.0.0.1:1080"}
+    c["outbounds"] = {"direct": [direct], "socks": [socks], "hybrid": [socks, direct]}[m]
+    tag = c["outbounds"][0]["tag"]
+    ib["default-outbound"] = tag
+    c["router"] = {"src": HYBRID} if m == "hybrid" else {"default-outbound": tag}
+    return c
+
+
+HYBRID = 'return function(ctx)\n  if ctx.network_type == "udp" then return "direct-out" end\n  return "warp-out"\nend\n'
+
+
+def encode(c):
+    inbound(c)
+    return yaml.safe_dump(c, sort_keys=False, allow_unicode=True)
+
+
+def load(p):
+    c = yaml.safe_load(p.read_text())
+    inbound(c)
+    return c
+
+
+def configs():
+    m = mode()
+    existing = {i: load(conf(i)) for i in MODES if conf(i).exists()}
+    base = existing.get(m) or next(iter(existing.values()), None) or fresh()
+    changes = {conf(i): (encode(routed(base, i)), 0o600) for i in MODES if i not in existing}
+    if not (Q / "last-mode").exists():
+        changes[Q / "last-mode"] = (m + "\n", 0o600)
+    if any(u.get("password") == "changeme" for c in existing.values() for u in inbound(c)["users"]):
+        print("警告：旧配置仍有默认密码，请立即运行 switch-quic passwd。")
+    return changes
+
+
+def update(kind, value):
+    docs = {conf(m): load(conf(m)) for m in MODES}
+    for c in docs.values():
+        ib = inbound(c)
+        if kind == "profile":
+            profile(ib, value)
+        elif kind == "level":
+            require(value in ("warn", "info", "debug", "error"), "日志等级无效", 2)
+            c["log-level"] = value
+        elif kind == "passwd":
+            require(
+                len(ib["users"]) == 1 and not ib.get("user-store"),
+                "多用户或 user-store 请手动管理",
+                3,
+            )
+            name, password = value
+            require(name.strip() and len(password) >= 16, "用户名不能为空，密码至少 16 字符", 2)
+            ib["users"][0].update(username=name, password=password)
+        else:
+            raise ValueError(kind)
+    return {p: (encode(c), 0o600) for p, c in docs.items()}
+
+
+def rc(s, cmd):
+    return run("rc-service", s, cmd, check=False, capture_output=True).returncode == 0
+
+
+def listening(s, m):
+    port = int(inbound(load(conf(m)))["bind-addr"].rsplit(":", 1)[1]) if s == SQ else 1080
+    rows = out("ss", "-H", "-lunp" if s == SQ else "-ltnp", "sport", "=", ":" + str(port))
+    for pid in re.findall(r"pid=(\d+)", rows):
+        try:
+            proc = Path("/proc") / pid
+            if (proc / "exe").resolve() != B / (SQ if s == SQ else "warp"):
+                continue
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if (str(conf(m)) if s == SQ else "127.0.0.1:1080").encode() in args:
+                return int(pid)
+        except OSError:
+            continue
+    return 0
+
+
+def ready(s, m):
+    for _ in range(12):
+        time.sleep(0.5)
+        if rc(s, "status") and listening(s, m):
+            return True
+    return False
+
+
+def proxy():
+    return out(
+        "curl",
+        "--noproxy",
+        "",
+        "-fsS",
+        "--max-time",
+        "10",
+        "--proxy",
+        "socks5h://127.0.0.1:1080",
+        "https://ipv4.icanhazip.com",
+    )
+
+
+def check_proxy():
+    import ipaddress
+
+    try:
+        return str(ipaddress.ip_address(proxy()))
+    except (ValueError, subprocess.SubprocessError):
+        require(False, "WARP SOCKS 请求失败", 4)
+
+
+def guard(s, install=False):
+    root = Q if s == SQ else W
+    svc = I / s
+    mark = root / MARK
+    legacy = (
+        s == SQ
+        and svc.is_file()
+        and 'command="/usr/local/bin/shadowquic-daemon.sh"' in svc.read_text()
+    )
+    plus = (
+        [B / SQ, B / "shadowquic-daemon.sh", B / "quic-manager", B / "switch-quic"]
+        if s == SQ
+        else [B / "warp", B / "warp-manager", B / "warpctl", B / "warp-keepalive.sh"]
+    )
+    for p in [root, mark, svc, L / ("warp-alpine-" + s), *plus]:
+        require(not p.is_symlink(), "拒绝符号链接 " + str(p), 6)
+    plus.extend([B / ("warp-alpine-" + s + ".py"), L / ("warp-alpine-" + s)])
+    if s == WG:
+        plus.append(B / "warp-alpine-daemon.sh")
+    for path in plus:
+        require(not path.is_symlink(), "拒绝符号链接 " + str(path), 6)
+    if not mark.is_file():
+        require(
+            install and not root.exists() and not any(p.exists() for p in [svc, *plus]),
+            f"{s} 缺少归属标记，拒绝修改；参见 README 的迁移说明",
+            6,
+        )
+    if svc.exists():
+        require(MANAGED in svc.read_text() or legacy, "服务文件不属于本项目", 6)
+    if s == SQ:
+        for p in [Q / "last-mode", *(conf(m) for m in MODES)]:
+            require(not p.is_symlink(), "配置路径为符号链接", 6)
+
+
+def transact(s, changes, target=None, enable=False):
+    guard(s, enable)
+    old = mode() if s == SQ else "direct"
+    dest = target or old
+    require(dest in MODES, "非法模式", 2)
+    if s == SQ:
+        require(conf(dest).exists() or conf(dest) in changes, "缺少目标配置", 3)
+        if conf(dest) not in changes:
+            load(conf(dest))
+        if dest != "direct":
+            check_proxy()
+    category = "upgrade" if enable else "config"
+    group = D / category
+    group.mkdir(exist_ok=True)
+    snap = Path(tempfile.mkdtemp(prefix=s + "-", dir=group))
+    prior = {}
+    fresh_root = Q if s == SQ else W
+    made_root = not fresh_root.exists()
+    for n, p in enumerate(changes):
+        require(not p.is_symlink(), "拒绝符号链接 " + str(p), 6)
+        bak = snap / str(n)
+        prior[p] = None
+        if p.exists():
+            shutil.copy2(p, bak)
+            require(digest(bak) == digest(p), "备份校验失败")
+            prior[p] = bak
+    atomic(
+        snap / "index.json", json.dumps({str(p): b.name if b else None for p, b in prior.items()})
+    )
+    running = (I / s).exists() and rc(s, "status")
+    enabled = (Path("/etc/runlevels/default") / s).is_symlink()
+    if running:
+        require(rc(s, "stop"), "旧服务无法停止", 4)
+    try:
+        if made_root:
+            fresh_root.mkdir(parents=True, mode=0o700)
+        for p, (data, perm) in changes.items():
+            atomic(p, data, perm)
+            if isinstance(data, Path):
+                require(digest(p) == digest(data), "落盘校验失败", 5)
+        if s == SQ and enable:
+            require(
+                out(B / SQ, "-V").split()[-1]
+                == os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v"),
+                "版本回读不符",
+                5,
+            )
+        require(rc(s, "start") and ready(s, dest), f"{s} 启动或监听验证失败", 4)
+        if s == WG:
+            print("SOCKS HTTP 出口:", check_proxy())
+        if enable and not enabled:
+            run("rc-update", "add", s, "default")
+    except BaseException:
+        rc(s, "stop")
+        if enable and not enabled:
+            run("rc-update", "del", s, "default", check=False, capture_output=True)
+        for p, b in prior.items():
+            if b:
+                atomic(p, b, b.stat().st_mode & 0o777)
+            else:
+                p.unlink(missing_ok=True)
+        if made_root and fresh_root.exists() and not any(fresh_root.iterdir()):
+            fresh_root.rmdir()
+        if running:
+            require(rc(s, "start") and ready(s, old), "旧服务恢复失败，备份 " + str(snap), 4)
+        print("已恢复事务前的文件与启停状态；备份:", snap, file=sys.stderr)
+        raise
+    print("已验证", s, dest if s == SQ else "127.0.0.1:1080")
+    if not prior:
+        (snap / "index.json").unlink()
+        snap.rmdir()
+    for d in sorted(group.glob(s + "-*"), key=lambda x: x.stat().st_mtime_ns, reverse=True)[3:]:
+        if (d / "index.json").is_file():
+            shutil.rmtree(d)
+
+
+def service(s):
+    if s == SQ:
+        daemon = B / "shadowquic-daemon.sh"
+        script = """#!/bin/sh
+set -eu
+umask 077
+m=$(cat /etc/shadowquic/last-mode)
+case "$m" in direct|socks|hybrid) ;; *) exit 3;; esac
+exec /usr/local/bin/shadowquic -c "/etc/shadowquic/server-$m.yaml" >>"/var/log/shadowquic-$m.log" 2>&1
+"""
+        logs = " ".join("/var/log/shadowquic-" + m + ".log" for m in MODES)
+    else:
+        daemon = B / "warp-alpine-daemon.sh"
+        script = """#!/bin/sh
+set -eu
+umask 077
 cd /opt/warp-go
-curl -6 -s --connect-timeout 3 https://ipv6.icanhazip.com -o /dev/null 2>/dev/null && M=6 || M=4
-nohup "$W" -ip "$M" -l 127.0.0.1:1080 > /opt/warp-go/warp.log 2>&1 &
-KEEP
-    chmod +x /usr/local/bin/warp-keepalive.sh
-    (crontab -l 2>/dev/null | grep -v warp-keepalive; echo "* * * * * /usr/local/bin/warp-keepalive.sh >/dev/null 2>&1") | crontab - 2>/dev/null || true
-    echo "[✓] WARP 保活已安装"
-}
-
-# ---------- shadowquic ----------
-# 获取 shadowquic 官方最新 release tag：优先 GitHub API，失败时回退到 releases/latest 的 302 重定向。
-fetch_shadowquic_version() {
-    _v=$(curl -sL --connect-timeout 5 --max-time 12 https://api.github.com/repos/spongebob888/shadowquic/releases/latest 2>/dev/null \
-        | grep '"tag_name"' | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/' || true)
-    if [ -z "$_v" ]; then
-        _v=$(curl -s -o /dev/null -w '%{redirect_url}' --connect-timeout 5 --max-time 12 \
-            https://github.com/spongebob888/shadowquic/releases/latest 2>/dev/null \
-            | sed -n 's#.*/tag/##p' || true)
-    fi
-    printf '%s' "$_v"
-}
-
-# 读取已安装的 shadowquic 版本号（如 0.4.0）；未安装时输出为空。
-installed_shadowquic_version() {
-    [ -x /usr/local/bin/shadowquic ] || return 0
-    /usr/local/bin/shadowquic --version 2>&1 | sed -n 's/.*[^0-9]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1
-}
-
-# 自动拉取官方最新版并覆盖当前版本（已是最新则跳过，保持幂等）。
-# 钉住版本：SHADOWQUIC_VERSION=v0.3.13 sh $0 quic
-# 强制重装：SHADOWQUIC_FORCE=1 sh $0 quic
-install_shadowquic() {
-    SQ_TARGET="${SHADOWQUIC_VERSION:-}"
-    if [ -n "$SQ_TARGET" ]; then
-        case "$SQ_TARGET" in v*) ;; *) SQ_TARGET="v$SQ_TARGET" ;; esac
-    else
-        echo "[i] 获取 shadowquic 官方最新版本..."
-        SQ_TARGET=$(fetch_shadowquic_version)
-    fi
-
-    SQ_CUR=$(installed_shadowquic_version)
-    if [ -z "$SQ_TARGET" ]; then
-        # 拿不到官方版本信息：不猜测、不降级；已有版本则保留，全新安装才用兜底版本
-        if [ -n "$SQ_CUR" ]; then
-            echo "[!] 无法获取官方最新版本信息（请检查到 github.com / api.github.com 的连通性）"
-            echo "    保留当前版本 $SQ_CUR，未做任何改动"
-            return 0
-        fi
-        SQ_TARGET="v0.4.0"
-    fi
-
-    if [ -n "$SQ_CUR" ] && [ "${SQ_TARGET#v}" = "$SQ_CUR" ] && [ "${SHADOWQUIC_FORCE:-0}" != "1" ]; then
-        echo "[✓] shadowquic 已是最新版 $SQ_CUR（跳过重装）"
-        return 0
-    fi
-
-    SQ_ASSET="shadowquic-x86_64-linux-musl"
-    SQ_URL="https://github.com/spongebob888/shadowquic/releases/download/${SQ_TARGET}/${SQ_ASSET}"
-    if [ -n "$SQ_CUR" ]; then
-        echo "[i] shadowquic $SQ_CUR -> ${SQ_TARGET#v}，正在下载覆盖..."
-    else
-        echo "[i] 下载安装 shadowquic ${SQ_TARGET}..."
-    fi
-
-    SQ_TMP="/tmp/shadowquic.$$"
-    SQ_CODE=$(curl -sL --connect-timeout 5 --max-time 300 -w '%{http_code}' -o "$SQ_TMP" "$SQ_URL" 2>/dev/null || true)
-    if [ "$SQ_CODE" != "200" ]; then
-        rm -f "$SQ_TMP"
-        case "$SQ_CODE" in
-            404)
-                echo "[✗] shadowquic 版本 ${SQ_TARGET} 不存在：官方 release 没有该版本（HTTP 404）"
-                echo "     请检查 SHADOWQUIC_VERSION 指定的版本号是否正确"
-                ;;
-            *)
-                echo "[✗] shadowquic 下载失败：无法连接 github.com（版本 ${SQ_TARGET}，HTTP ${SQ_CODE:-无响应}）"
-                echo "     请检查到 github.com 的连通性（DNS/网络），或手动将 shadowquic 放到 /usr/local/bin/shadowquic 后重试"
-                ;;
-        esac
-        if [ -n "$SQ_CUR" ]; then
-            echo "[!] 已保留当前可用版本：$SQ_CUR（未受影响）"
-        fi
-        exit 1
-    fi
-
-    if [ ! -s "$SQ_TMP" ] || [ "$(head -c 4 "$SQ_TMP" 2>/dev/null)" != "$(printf '\x7f\x45\x4c\x46')" ]; then
-        echo "[✗] shadowquic 下载内容无效：不是 ELF 可执行文件（版本 ${SQ_TARGET}）"
-        rm -f "$SQ_TMP"
-        exit 1
-    fi
-
-    # 官方 release API 提供 sha256 摘要时做完整性校验（拿不到摘要则跳过，不假装校验过）
-    if command -v sha256sum >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-        SQ_SHA=$(curl -sL --connect-timeout 5 --max-time 12 "https://api.github.com/repos/spongebob888/shadowquic/releases/tags/${SQ_TARGET}" 2>/dev/null \
-            | jq -r --arg n "$SQ_ASSET" '.assets[]? | select(.name==$n) | (.digest // "")' 2>/dev/null | sed -n 's/^sha256://p' | head -1 || true)
-        if [ -n "$SQ_SHA" ]; then
-            SQ_GOT=$(sha256sum "$SQ_TMP" | awk '{print $1}' || true)
-            if [ "$SQ_GOT" != "$SQ_SHA" ]; then
-                echo "[✗] shadowquic SHA-256 校验失败：下载内容与官方摘要不一致"
-                echo "     期望 $SQ_SHA"
-                echo "     实际 $SQ_GOT"
-                rm -f "$SQ_TMP"
-                exit 1
-            fi
-            echo "[✓] SHA-256 校验通过"
-        fi
-    fi
-
-    # 覆盖前备份旧版，便于回滚（备份名含时间戳）
-    if [ -x /usr/local/bin/shadowquic ]; then
-        cp -a /usr/local/bin/shadowquic "/usr/local/bin/shadowquic.bak-$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
-    fi
-
-    chmod 755 "$SQ_TMP"
-    mv -f "$SQ_TMP" /usr/local/bin/shadowquic
-
-    # 覆盖后回读版本号二次确认，防止“替换成功但未生效”的假成功
-    SQ_NEW=$(installed_shadowquic_version)
-    if [ "${SQ_TARGET#v}" != "$SQ_NEW" ]; then
-        echo "[✗] shadowquic 版本确认失败：期望 ${SQ_TARGET#v}，实际 ${SQ_NEW:-未知}"
-        echo "     请检查 /usr/local/bin 下是否还有其他 shadowquic 副本"
-        exit 1
-    fi
-
-    if [ -n "$SQ_CUR" ]; then
-        echo "[✓] shadowquic 已更新：$SQ_CUR -> $SQ_NEW"
-    else
-        echo "[✓] shadowquic 安装完成（$SQ_NEW）"
-    fi
-
-    # 正在运行的服务需重启才能加载新二进制；
-    # 只有本仓库部署的服务（daemon 指向 shadowquic-daemon.sh 或带管理标记）才自动重启，
-    # 避免重启被其他项目接管的同名服务。
-    if [ -f /etc/init.d/shadowquic ] && rc-service shadowquic status >/dev/null 2>&1; then
-        if grep -q 'shadowquic-daemon\.sh' /etc/init.d/shadowquic 2>/dev/null \
-           || [ -f /etc/shadowquic/.managed-by-warp-go ]; then
-            rc-service shadowquic restart >/dev/null 2>&1 || true
-            echo "[✓] 已重启 ShadowQuic 服务以加载新版本"
-        else
-            echo "[i] 提示：服务正在运行，重启后新版本才生效：rc-service shadowquic restart"
-        fi
-    fi
-}
-
-config_shadowquic() {
-    mkdir -p /etc/shadowquic
-    # 已有配置时不覆盖（避免破坏现有部署或被其他项目接管的服务）。
-    # 任一配置文件存在即视为已配置，只补齐缺失项，绝不覆盖已有文件。
-    if [ -f /etc/shadowquic/server-direct.yaml ] || [ -f /etc/shadowquic/server-socks.yaml ]; then
-        echo "[✓] ShadowQuic 配置已存在，跳过覆盖（仅补齐缺失项）"
-        [ -f /etc/shadowquic/last-mode ] || echo "direct" > /etc/shadowquic/last-mode
-        return 0
-    fi
-    cat > /etc/shadowquic/server-direct.yaml << 'YAML'
-# ShadowQuic v0.4.x 服务端配置（直连出站）
-# 字段结构与官方 0.4.x 一致；双文件由 last-mode 切换，文件名勿改
-inbounds:
-  - tag: sq-in
-    type: shadowquic
-    bind-addr: "[::]:1443"
-    default-outbound: direct-out
-    users:
-      - username: "user1"
-        password: "changeme"
-    # 伪装域名：微软 / Akamai，非 Cloudflare 托管，且真实提供 HTTP/3
-    server-name: "www.bing.com"
-    jls-upstream:
-      addr: "www.bing.com:443"
-      rate-limit: 10000000
-    alpn: ["h3"]
-    zero-rtt: true
-    congestion-control: bbr
-    gso: true
-    mtu-discovery: true
-    # 高丢包网络：关掉黑洞检测，避免 MTU 被砸回 min-mtu 后 datagram 大包全丢
-    blackhole-detection: false
-    blackhole-threshold: 20
-    initial-mtu: 1400
-    min-mtu: 1280
-    # 内存硬顶靠 receive-window，流数可放心放大；400 条并发会话才够浏览器用
-    max-concurrent-bidi-streams: 400
-    max-concurrent-uni-streams: 400
-    stream-receive-window: 1572864
-    receive-window: 6291456
-    send-window: 8388608
-outbounds:
-  - tag: direct-out
-    type: direct
-    dns-strategy: prefer-ipv4
-    tcp-keep-alive: true
-router:
-  default-outbound: direct-out
-log-level: info
-YAML
-    cat > /etc/shadowquic/server-socks.yaml << 'YAML'
-# ShadowQuic v0.4.x 服务端配置（经 WARP SOCKS5 出站）
-# 字段结构与官方 0.4.x 一致；双文件由 last-mode 切换，文件名勿改
-inbounds:
-  - tag: sq-in
-    type: shadowquic
-    bind-addr: "[::]:1443"
-    default-outbound: warp-out
-    users:
-      - username: "user1"
-        password: "changeme"
-    # 伪装域名：微软 / Akamai，非 Cloudflare 托管，且真实提供 HTTP/3
-    server-name: "www.bing.com"
-    jls-upstream:
-      addr: "www.bing.com:443"
-      rate-limit: 10000000
-    alpn: ["h3"]
-    zero-rtt: true
-    congestion-control: bbr
-    gso: true
-    mtu-discovery: true
-    # 高丢包网络：关掉黑洞检测，避免 MTU 被砸回 min-mtu 后 datagram 大包全丢
-    blackhole-detection: false
-    blackhole-threshold: 20
-    initial-mtu: 1400
-    min-mtu: 1280
-    # 内存硬顶靠 receive-window，流数可放心放大；400 条并发会话才够浏览器用
-    max-concurrent-bidi-streams: 400
-    max-concurrent-uni-streams: 400
-    stream-receive-window: 1572864
-    receive-window: 6291456
-    send-window: 8388608
-outbounds:
-  - tag: warp-out
-    type: socks
-    addr: "127.0.0.1:1080"
-router:
-  default-outbound: warp-out
-log-level: info
-YAML
-    echo "direct" > /etc/shadowquic/last-mode
-    chmod 600 /etc/shadowquic/server-direct.yaml /etc/shadowquic/server-socks.yaml
-    touch /etc/shadowquic/.managed-by-warp-go
-    echo "[✓] 配置创建完成"
-}
-
-setup_service() {
-    mkdir -p /var/log/shadowquic
-    cat > /etc/init.d/shadowquic << 'OPENRC'
-#!/sbin/openrc-run
+ip=4
+if curl -6fsS --max-time 4 https://ipv6.icanhazip.com -o /dev/null; then ip=6; fi
+exec /usr/local/bin/warp -ip "$ip" -l 127.0.0.1:1080 >>/opt/warp-go/warp.log 2>&1
+"""
+        logs = "/opt/warp-go/warp.log"
+    unit = f"""#!/sbin/openrc-run
+{MANAGED}
 supervisor=supervise-daemon
-name="ShadowQuic"
-command="/usr/local/bin/shadowquic-daemon.sh"
-pidfile="/run/$RC_SVCNAME.pid"
+command="{daemon}"
 respawn_delay=5
 respawn_max=0
-output_log="/var/log/shadowquic-service.log"
-error_log="/var/log/shadowquic-service.log"
-OPENRC
-    chmod +x /etc/init.d/shadowquic
-    rc-update add shadowquic default >/dev/null 2>&1
-    echo "[✓] 开机自启已设置"
-
-    cat > /usr/local/bin/shadowquic-daemon.sh << 'DAEMON'
-#!/bin/sh
-MODE=$(cat /etc/shadowquic/last-mode 2>/dev/null || echo "direct")
-CONF="/etc/shadowquic/server-${MODE}.yaml"
-LOG="/var/log/shadowquic-${MODE}.log"
-mkdir -p /var/log/shadowquic 2>/dev/null || true
-# 用绝对路径调用，避免服务环境 PATH 差异导致启动失败
-exec /usr/local/bin/shadowquic -c "$CONF" >> "$LOG" 2>&1
-DAEMON
-    chmod +x /usr/local/bin/shadowquic-daemon.sh
+depend() {{
+    use net
+    {'after warp-go' if s==SQ else ':'}
+}}
+"""
+    rotation = (
+        MANAGED
+        + "\n"
+        + logs
+        + """ {
+    size 5M
+    rotate 3
+    compress
+    copytruncate
+    missingok
+    notifempty
 }
+"""
+    )
+    return {
+        daemon: (script, 0o755),
+        I / s: (unit, 0o755),
+        L / ("warp-alpine-" + s): (rotation, 0o644),
+    }
 
-setup_quic_switch() {
-    cat > /usr/local/bin/switch-quic << 'SWITCH'
-#!/bin/sh
-stop_all() {
-    # 只操作本仓库管理的服务；不 pkill 外部进程
-    # （同机可能有其他项目共用 /usr/local/bin/shadowquic 二进制）
-    if [ -f /etc/shadowquic/.managed-by-warp-go ]; then
-        rc-service shadowquic stop 2>/dev/null || true
-    else
-        echo "[!] /etc/shadowquic 未被本仓库管理，跳过 stop（避免影响其他项目）"
-    fi
-    sleep 2
-}
-case "${1:-}" in
-    direct)  stop_all; echo "direct" > /etc/shadowquic/last-mode; rc-service shadowquic start; echo "已切换到直连出站" ;;
-    socks)   stop_all; echo "socks" > /etc/shadowquic/last-mode; rc-service shadowquic start; echo "已切换到 SOCKS5 出站" ;;
-    stop)    stop_all; echo "已停止" ;;
-    restart) stop_all; rc-service shadowquic start; echo "已重启" ;;
-    status)  echo "模式: $(cat /etc/shadowquic/last-mode 2>/dev/null)"; rc-service shadowquic status 2>/dev/null; ps aux | grep shadowquic | grep -v grep || echo "无进程" ;;
-    log)     tail -30 "/var/log/shadowquic-$(cat /etc/shadowquic/last-mode 2>/dev/null || echo direct).log" 2>/dev/null || echo "无日志" ;;
-    *)       echo "用法: switch-quic {direct|socks|stop|restart|status|log}" ;;
-esac
-SWITCH
-    chmod +x /usr/local/bin/switch-quic
-}
 
-setup_warp_commands() {
-    # warpctl
-    cat > /usr/local/bin/warpctl << 'CTL'
-#!/bin/sh
-case "${1:-status}" in
-    status|st) P=$(pgrep -f "/usr/local/bin/warp -ip" | head -1); [ -n "$P" ] && echo "运行中 PID=$P 出口IP=$(curl -x socks5h://127.0.0.1:1080 -s --connect-timeout 3 https://ipv4.icanhazip.com 2>/dev/null || echo ?)" || echo "未运行";;
-    restart|re)
-        pkill -f '[/]usr/local/bin/warp -ip' 2>/dev/null || true
-        sleep 1
-        cd /opt/warp-go
-        curl -6 -s --connect-timeout 3 https://ipv6.icanhazip.com -o /dev/null 2>/dev/null && M=6 || M=4
-        nohup /usr/local/bin/warp -ip "$M" -l 127.0.0.1:1080 > /opt/warp-go/warp.log 2>&1 &
-        sleep 3
-        curl -x socks5h://127.0.0.1:1080 -s --connect-timeout 5 https://ipv4.icanhazip.com
-        ;;
-    ip) curl -x socks5h://127.0.0.1:1080 -s --connect-timeout 5 https://ipv4.icanhazip.com 2>/dev/null || echo "不可用";;
-    log) tail -30 /opt/warp-go/warp.log 2>/dev/null || echo "无日志";;
-    *) echo "用法: warpctl status|restart|ip|log";;
-esac
-CTL
-    chmod +x /usr/local/bin/warpctl
+def wrapper(s, action):
+    return (
+        "#!/bin/sh\n"
+        + MANAGED
+        + "\nexec /usr/bin/python3 -I /usr/local/bin/warp-alpine-"
+        + s
+        + ".py "
+        + action
+        + ' "$@"\n'
+    )
 
+
+def install(s, tmp):
+    root = Q if s == SQ else W
+    guard(s, True)
+    changes = binary(s, tmp)
+    changes.update(service(s))
+    changes[root / MARK] = (MANAGED + "\n", 0o600)
+    changes[B / ("warp-alpine-" + s + ".py")] = (Path(__file__), 0o700)
+    first = s == SQ and not any(conf(m).exists() for m in MODES)
+    if s == SQ:
+        changes.update(configs())
+        commands = {"quic-manager": "menu", "switch-quic": "switch"}
+    else:
+        commands = {"warpctl": "warpctl", "warp-manager": "panel"}
+        if not (W / "reg.json").exists():
+            exe = changes[B / "warp"][0] if B / "warp" in changes else B / "warp"
+            run(exe, "-reg", cwd=tmp, capture_output=True, timeout=90)
+            reg = tmp / "reg.json"
+            require(reg.exists() and json.loads(reg.read_text()).get("id"), "WARP 注册失败")
+            changes[W / "reg.json"] = (reg, 0o600)
+    if s == WG and (W / "reg.json").exists():
+        require(
+            not (W / "reg.json").is_symlink()
+            and json.loads((W / "reg.json").read_text()).get("id"),
+            "注册文件无效",
+            3,
+        )
+    for cmd, action in commands.items():
+        changes[B / cmd] = (wrapper(s, action), 0o755)
+    transact(s, changes, enable=True)
+    if first:
+        print(
+            "凭据已保存于 /etc/shadowquic/server-direct.yaml（600）。本机 root 可用 switch-quic credentials 查看。"
+        )
+    if not rc("crond", "status"):
+        print("提示：crond 未运行；请安排定时执行 logrotate。")
+
+
+def status(s, full=False):
+    m = mode() if s == SQ else "direct"
+    pid = listening(s, m) if rc(s, "status") else 0
+    print(
+        s,
+        "模式: " + m if s == SQ else "SOCKS5 127.0.0.1:1080",
+        "PID: " + str(pid) if pid else "停止或未就绪",
+    )
+    if not full:
+        return
+    require(pid, "未通过服务与监听检查", 4)
+    print(out("ps", "-p", pid, "-o", "pid,rss,%cpu,etime,comm"))
+    print("文件系统可用 MiB:", shutil.disk_usage("/").free // 1048576)
+    if s == SQ:
+        print(out(B / SQ, "-V"))
+        for x in MODES:
+            load(conf(x))
+        print("三份 YAML 基础结构正常；当前日志级别", load(conf(m)).get("log-level", "info"))
+        if m == "hybrid":
+            print("UDP 经 VPS 直连，不经 WARP")
+    if s == WG or m != "direct":
+        print("SOCKS HTTPS 出口:", check_proxy())
+
+
+def remove(services):
+    for s in services:
+        guard(s)
+    for s in services:
+        if rc(s, "status"):
+            require(rc(s, "stop"), "停止失败", 4)
+        if (Path("/etc/runlevels/default") / s).is_symlink():
+            run("rc-update", "del", s, "default")
+        names = (
+            [SQ, "switch-quic", "quic-manager"] if s == SQ else ["warp", "warpctl", "warp-manager"]
+        )
+        for p in [*service(s), B / ("warp-alpine-" + s + ".py"), *(B / n for n in names)]:
+            p.unlink(missing_ok=True)
+        print(s, "已卸载，保留配置、标记、日志、备份及可选 sing-box 模块")
+
+
+def menu(panel=False):
+    opts = {
+        "1": ["switch-quic", "direct"],
+        "2": ["switch-quic", "socks"],
+        "3": ["switch-quic", "restart"],
+        "4": ["switch-quic", "stop"],
+        "5": ["switch-quic", "log"],
+        "6": ["switch-quic", "edit"],
+        "7": ["switch-quic", "passwd"],
+        "8": ["switch-quic", "hybrid"],
+        "9": ["switch-quic", "health"],
+        "p": ["switch-quic", "profile"],
+        "l": ["switch-quic", "level"],
+    }
+    if panel:
+        opts.update(
+            {
+                "w": ["warpctl", "health"],
+                "r": ["warpctl", "restart"],
+                "a": ["sb-on"],
+                "b": ["sb-off"],
+            }
+        )
+    while True:
+        print(
+            "1 直连 | 2 SOCKS | 3 重启 | 4 停止 | 5 日志 | 6 编辑当前配置 | 7 统一改密\n8 混合(TCP WARP / UDP VPS) | 9 健康 | p 档位 | l 日志等级 | 0 退出"
+        )
+        if panel:
+            print("w WARP 健康 | r WARP 重启 | a/b sing-box 接入/断开 WARP")
+        k = input("> ").strip()
+        if k == "0":
+            return
+        if k not in opts:
+            continue
+        cmd = opts[k][:]
+        if k in ("p", "l"):
+            cmd.append(input("small/balanced/fast: " if k == "p" else "warn/info/debug/error: "))
+        if (B / cmd[0]).exists():
+            run(B / cmd[0], *cmd[1:], check=False, timeout=None)
+        else:
+            print("未安装该模块")
+
+
+def manage(s, args):
+    cmd = args[0] if args else "status"
+    if cmd in ("status", "st", "health"):
+        return status(s, cmd == "health")
+    guard(s)
+    if cmd == "log":
+        return run(
+            "tail",
+            "-n",
+            "40",
+            ("/var/log/shadowquic-" + mode() + ".log") if s == SQ else W / "warp.log",
+        )
+    if cmd == "stop":
+        require(rc(s, "stop") and not rc(s, "status"), "停止失败", 4)
+        return
+    if s == WG:
+        if cmd == "ip":
+            print(check_proxy())
+            return
+        require(
+            cmd in ("restart", "re", "start"), "warpctl status|start|stop|restart|log|health|ip", 2
+        )
+        require(
+            rc(s, "start" if cmd == "start" else "restart") and ready(s, "direct"), "WARP 未就绪", 4
+        )
+        print(check_proxy())
+        return
+    if cmd == "credentials":
+        require(sys.stdout.isatty(), "仅交互终端可查看", 2)
+        for user in inbound(load(conf(mode())))["users"]:
+            print(repr(user["username"]), repr(user["password"]))
+        return
+    if cmd in MODES:
+        if cmd == "hybrid":
+            print("注意：UDP 使用 VPS 出口，只有 TCP 走 WARP。")
+        return transact(s, {Q / "last-mode": (cmd + "\n", 0o600)}, cmd)
+    if cmd in ("restart", "start"):
+        return transact(s, {})
+    if cmd == "passwd":
+        require(sys.stdin.isatty(), "请在终端交互改密", 2)
+        name = input("新用户名: ").strip()
+        pw = getpass.getpass("新密码（至少 16 字符）: ")
+        require(pw == getpass.getpass("重复密码: "), "密码不一致", 2)
+        value = (name, pw)
+    elif cmd in ("profile", "level") and len(args) == 2:
+        value = args[1]
+    elif cmd == "edit":
+        p = conf(mode())
+        with tempfile.TemporaryDirectory(dir=D) as tmp:
+            f = Path(tmp) / p.name
+            shutil.copyfile(p, f)
+            run("nano", f, timeout=None)
+            load(f)
+            return transact(s, {p: (f, 0o600)})
+    else:
+        require(
+            False,
+            "switch-quic direct|socks|hybrid|start|stop|restart|status|log|health|passwd|credentials|profile|level|edit",
+            2,
+        )
+    return transact(s, update(cmd, value))
+
+
+def migrate():
+    # One explicit migration, only from the exact e73d870 cron installation.
+    expected = {
+        "warp": WARP_SHA,
+        "warp-keepalive.sh": "c93e3db93b8bee7a77ab528125c05faeb5adabda6d6d8d116f1e04205d88b2d0",
+        "warpctl": "640797bbc2fe11eadd961db6816c6fb8fc08f5ba0bf3939aadeaf42bf6cb1521",
+        "warp-manager": "414250ca668308ea589e97b2b28aa11c0bf5ff462168a61514a02e95f5128453",
+    }
+    require(
+        not (I / WG).exists()
+        and not (W / MARK).exists()
+        and not W.is_symlink()
+        and (W / "reg.json").is_file(),
+        "仅适用原版 cron WARP",
+        6,
+    )
+    for name, sha in expected.items():
+        path = B / name
+        require(
+            path.is_file() and not path.is_symlink() and digest(path) == sha,
+            "旧文件不匹配 " + name,
+            6,
+        )
+    entry = "* * * * * /usr/local/bin/warp-keepalive.sh >/dev/null 2>&1"
+    old = run("crontab", "-l", capture_output=True).stdout
+    require(old.splitlines().count(entry) == 1, "未找到唯一原版 cron 条目", 6)
+    saved = D / ("legacy-" + str(time.time_ns()))
+    saved.mkdir(mode=0o700)
+    for name in expected:
+        shutil.copy2(B / name, saved / name)
+    atomic(saved / "crontab", old)
+    # Require a maintenance stop by the owner; never kill an unclaimed process.
+    require(
+        not out("ss", "-H", "-ltn", "sport", "=", ":1080"),
+        "请先在维护窗口停止原版 WARP，再立即重试",
+        6,
+    )
+    new = "".join(line for line in old.splitlines(True) if line.rstrip("\n") != entry)
+    run("crontab", "-", input=new)
+    try:
+        require(
+            not out("ss", "-H", "-ltn", "sport", "=", ":1080"),
+            "旧版 WARP 已自动恢复，请重新安排维护",
+            6,
+        )
+        atomic(W / MARK, MANAGED + "\n")
+        with tempfile.TemporaryDirectory(dir=D) as tmp:
+            install(WG, Path(tmp))
+    except BaseException:
+        (W / MARK).unlink(missing_ok=True)
+        run("crontab", "-", input=old)
+        raise
+    (B / "warp-keepalive.sh").unlink(missing_ok=True)
+    print("已迁移，旧文件备份：", saved)
+
+
+def main(action, *args):
+    require(os.geteuid() == 0, "需要 root")
+    os.umask(0o077)
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if action in ("menu", "panel"):
+        return menu(action == "panel")
+    D.mkdir(parents=True, exist_ok=True)
+    D.chmod(0o700)
+    with (D / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == "migrate-warp":
+            return migrate()
+        if action in ("switch", "warpctl"):
+            return manage(SQ if action == "switch" else WG, args)
+        if action in ("remove", "uninstall"):
+            chosen = [s for s, r in [(SQ, Q), (WG, W)] if r.exists() or (I / s).exists()]
+            return remove(chosen)
+        services = {"all": [WG, SQ], "warp": [WG], "quic": [SQ]}[action]
+        for s in services:
+            guard(s, True)
+        with tempfile.TemporaryDirectory(dir=D) as tmp:
+            for s in services:
+                install(s, Path(tmp))
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except yaml.YAMLError:
+        sys.exit("YAML 解析失败，请检查格式")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
+        sys.exit("操作失败: " + str(e))
+WARP_PY
+python3 -I "$TMPDIR/manager.py" "$ACTION"
+case "$ACTION" in remove|uninstall) exit 0;; esac
+setup_sb_switches() {
     # sing-box 开关脚本
     cat > /usr/local/bin/sb-on << 'SBON'
 #!/bin/sh
@@ -547,52 +882,8 @@ fi
 SBRESTART
     chmod +x /usr/local/bin/sb-restart
 
-    # 总管理面板
-    cat > /usr/local/bin/warp-manager << 'WMANAGER'
-#!/bin/sh
-RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
-pause() { read -r -p "按回车返回..." _; }
-while true; do
-    clear
-    MODE=$(cat /etc/shadowquic/last-mode 2>/dev/null || echo "未安装")
-    WARP_STATE=$(pgrep -f '[/]usr/local/bin/warp -ip' >/dev/null 2>&1 && echo "运行中" || echo "已停止")
-    SQ_STATE=$(pgrep -f '[/]usr/local/bin/shadowquic -c' >/dev/null 2>&1 && echo "运行中" || echo "已停止")
-    echo -e "${BOLD}========================================${NC}"
-    echo -e "${BOLD}      WARP + ShadowQuic 管理面板${NC}"
-    echo -e "${BOLD}========================================${NC}"
-    echo "WARP: $WARP_STATE | ShadowQuic: $SQ_STATE | 模式: $MODE"
-    echo ""
-    echo "1. WARP 状态"
-    echo "2. 重启 WARP"
-    echo "3. ShadowQuic 直连出站"
-    echo "4. ShadowQuic SOCKS5 出站"
-    echo "5. ShadowQuic 状态"
-    echo "6. ShadowQuic 日志"
-    echo "7. 打开 ShadowQuic 面板"
-    echo "8. Sing-box 接入 WARP"
-    echo "9. Sing-box 断开 WARP"
-    echo "0. 退出"
-    echo ""
-    read -r -p "请选择 [0-9]: " choice
-    case "$choice" in
-        1) warpctl status; pause;;
-        2) warpctl restart; pause;;
-        3) switch-quic direct; pause;;
-        4) switch-quic socks; pause;;
-        5) switch-quic status; pause;;
-        6) switch-quic log; pause;;
-        7) exec quic-manager;;
-        8) sb-on; pause;;
-        9) sb-off; pause;;
-        0) exit 0;;
-        *) echo -e "${RED}无效选项${NC}"; sleep 1;;
-    esac
-done
-WMANAGER
-    chmod +x /usr/local/bin/warp-manager
-    echo "[✓] warp-manager 已安装"
-}
 
+}
 # ---------- 可选 sing-box 1.13.14 模块 ----------
 setup_singbox_commands() {
     cat > /usr/local/bin/singbox-install << 'SBI'
@@ -761,176 +1052,9 @@ SBRM
     chmod +x /usr/local/bin/singbox-remove
 }
 
-setup_quic_commands() {
-    setup_quic_switch
-    # quic-manager
-    cat > /usr/local/bin/quic-manager << 'MANAGER'
-#!/bin/sh
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
-stop_all() {
-    # 只操作本仓库管理的服务；不 pkill 外部进程
-    # （同机可能有其他项目共用 /usr/local/bin/shadowquic 二进制）
-    if [ -f /etc/shadowquic/.managed-by-warp-go ]; then
-        rc-service shadowquic stop 2>/dev/null || true
-    else
-        echo "[!] /etc/shadowquic 未被本仓库管理，跳过 stop（避免影响其他项目）"
-    fi
-    sleep 2
-}
-show_menu() {
-    while true; do
-        MODE=$(cat /etc/shadowquic/last-mode 2>/dev/null || echo "direct")
-        if pgrep -f 'shadowquic -c' >/dev/null 2>&1; then RUNNING="${GREEN}● 运行中${NC}"; else RUNNING="${RED}● 已停止${NC}"; fi
-        clear
-        echo -e "${BOLD}╔══════════════════════════════════════╗${NC}"
-        echo -e "${BOLD}║        ShadowQuic 管理面板          ║${NC}"
-        echo -e "${BOLD}╚══════════════════════════════════════╝${NC}"
-        echo ""
-        echo -e "  ${CYAN}状态:${NC} ${RUNNING}    ${CYAN}端口:${NC} 1443"
-        echo -e "  ${CYAN}模式:${NC} $(echo $MODE | sed 's/direct/直连出站/;s/socks/SOCKS5出站/')"
-        echo ""
-        echo -e "  ${BOLD}1.${NC} 切换到直连出站"
-        echo -e "  ${BOLD}2.${NC} 切换到 SOCKS5 出站"
-        echo -e "  ${BOLD}3.${NC} 重启服务"
-        echo -e "  ${BOLD}4.${NC} 停止服务"
-        echo -e "  ${BOLD}5.${NC} 查看日志"
-        echo -e "  ${BOLD}6.${NC} 编辑配置"
-        echo -e "  ${BOLD}7.${NC} 修改用户名密码"
-        echo -e "  ${BOLD}0.${NC} 退出"
-        echo ""
-        read -p "  $(echo -e $CYAN)请选择 [0-7]:$(echo -e $NC) " choice
-        case "$choice" in
-            1) stop_all; echo "direct" > /etc/shadowquic/last-mode; rc-service shadowquic start; sleep 2; echo -e "${GREEN}✓ 已切换${NC}"; read -p "按回车返回...";;
-            2) stop_all; echo "socks" > /etc/shadowquic/last-mode; rc-service shadowquic start; sleep 2; echo -e "${GREEN}✓ 已切换${NC}"; read -p "按回车返回...";;
-            3) stop_all; rc-service shadowquic start; sleep 2; echo -e "${GREEN}✓ 已重启${NC}"; read -p "按回车返回...";;
-            4) stop_all; echo -e "${GREEN}✓ 已停止${NC}"; read -p "按回车返回...";;
-            5) tail -30 "/var/log/shadowquic-$(cat /etc/shadowquic/last-mode 2>/dev/null || echo direct).log" 2>/dev/null || echo "无日志"; read -p "按回车返回...";;
-            6) echo "  1) server-direct.yaml"; echo "  2) server-socks.yaml"; read -p "选择 [1-2]: " c; [ "$c" = "1" ] && nano /etc/shadowquic/server-direct.yaml; [ "$c" = "2" ] && nano /etc/shadowquic/server-socks.yaml; read -p "重启? [Y/n]: " ra; case "$ra" in n|N) ;; *) stop_all; rc-service shadowquic start; sleep 2; esac; read -p "按回车返回...";;
-            7) echo "  1) 直连"; echo "  2) SOCKS5"; read -p "选择 [1-2]: " p; [ "$p" = "1" ] && nano /etc/shadowquic/server-direct.yaml; [ "$p" = "2" ] && nano /etc/shadowquic/server-socks.yaml; read -p "重启? [Y/n]: " ra2; case "$ra2" in n|N) ;; *) stop_all; rc-service shadowquic start; sleep 2; esac; read -p "按回车返回...";;
-            0) echo -e "${GREEN}再见${NC}"; exit 0;;
-            *) echo -e "${RED}无效选择${NC}"; sleep 1;;
-        esac
-    done
-}
-[ ! -f /usr/local/bin/shadowquic ] && echo -e "${RED}shadowquic 未安装${NC}" && exit 1
-show_menu
-MANAGER
-    chmod +x /usr/local/bin/quic-manager
-    echo "[✓] quic-manager 已安装"
-}
 
-# ---------- 主流程 ----------
-echo ""
-echo "========================================"
-case "$ACTION" in
-    all)
-        echo "   warp-go + shadowquic 一键部署"
-        echo "   仅支持 Alpine Linux x86_64"
-        ;;
-    warp)
-        echo "   仅安装 WARP（不安装 ShadowQuic）"
-        echo "   仅支持 Alpine Linux x86_64"
-        ;;
-    quic)
-        echo "   仅安装 ShadowQuic（不安装 WARP）"
-        echo "   仅支持 Alpine Linux x86_64"
-        ;;
-esac
-echo "========================================"
-echo ""
-
-case "$ACTION" in
-    all)
-        find_warp
-        reg_warp
-        start_warp
-        install_shadowquic
-        config_shadowquic
-        setup_service
-        setup_warp_commands
-        setup_quic_commands
-        setup_singbox_commands
-        ;;
-    warp)
-        find_warp
-        reg_warp
-        start_warp
-        setup_warp_commands
-        ;;
-    quic)
-        install_shadowquic
-        config_shadowquic
-        setup_service
-        setup_quic_commands
-        ;;
-esac
-
-start_shadowquic_checked() {
-    rc-service shadowquic start 2>/dev/null || true
-    sleep 2
-    # 用服务状态 + pidfile 精确判断，避免把同机其他项目的 shadowquic 进程误判为本服务
-    if rc-service shadowquic status >/dev/null 2>&1 \
-       && [ -s /run/shadowquic.pid ] \
-       && kill -0 "$(cat /run/shadowquic.pid 2>/dev/null)" 2>/dev/null; then
-        echo "[✓] ShadowQuic 启动成功"
-    else
-        echo "[✗] ShadowQuic 启动失败，请检查日志: tail -n 50 /var/log/shadowquic-service.log"
-    fi
-}
-case "$ACTION" in
-    all|quic) start_shadowquic_checked ;;
-esac
-
-# 保活
-case "$ACTION" in
-    all|warp)
-        setup_warp_keepalive
-        ;;
-esac
-
-# 安全提示：默认凭据
-if [ "$ACTION" = "all" ] || [ "$ACTION" = "quic" ]; then
-    echo ""
-    echo "[安全提示] ShadowQuic 默认用户名/密码为 user1/changeme，"
-    echo "           请立即用 quic-manager 菜单「修改用户名密码」修改，"
-    echo "           或在云安全组限制 UDP 1443 来源 IP。"
+if [ "$ACTION" = all ]; then
+    setup_sb_switches
+    setup_singbox_commands
 fi
-if [ "$ACTION" = "warp" ]; then
-    echo ""
-    echo "========================================"
-    echo "   WARP 安装完成！"
-    echo "========================================"
-    echo ""
-    echo "WARP SOCKS5: socks5://127.0.0.1:$WARP_PORT"
-    echo ""
-    echo "管理命令:"
-    echo "  warpctl status|restart|ip|log"
-    echo ""
-    echo "提示: 如需 ShadowQuic，运行: sh $0 quic"
-elif [ "$ACTION" = "quic" ]; then
-    echo ""
-    echo "========================================"
-    echo "   ShadowQuic 安装完成！"
-    echo "========================================"
-    echo ""
-    echo "ShadowQuic: 端口 1443  用户: user1  密码: changeme"
-    echo ""
-    echo "管理命令:"
-    echo "  quic-manager"
-    echo "  switch-quic {direct|socks|status|log|restart}"
-    echo ""
-    echo "提示: 如需 WARP 出站（SOCKS5 127.0.0.1:1080），运行: sh $0 warp"
-else
-    echo ""
-    echo "========================================"
-    echo "   部署完成！"
-    echo "========================================"
-    echo ""
-    echo "WARP SOCKS5: socks5://127.0.0.1:$WARP_PORT"
-    echo "ShadowQuic: 端口 1443  用户: user1  密码: changeme"
-    echo ""
-    echo "管理命令:"
-    echo "  warpctl status|restart|ip|log"
-    echo "  quic-manager"
-    echo "  switch-quic {direct|socks|status|log|restart}"
-fi
+echo "[OK] $ACTION 安装和服务检查完成"
