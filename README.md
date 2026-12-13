@@ -13,20 +13,26 @@
 [![ShadowQuic](https://img.shields.io/badge/QUIC-ShadowQuic-8a2be2?style=for-the-badge)](https://github.com/spongebob888/shadowquic)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
-[安装](#install) · [迁移](#migration) · [管理](#manage) · [退出码6](#exit6) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [完整上手](#offline)
+[安装](#install) · [迁移](#migration) · [管理](#manage) · [退出码6](#exit6) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [装完怎么用](#offline)
 
 </div>
 
 <a id="install"></a>
 ## ⚡ 30 秒上手
 
-适用 Alpine Linux x86_64 + OpenRC，需 root、可用 APK 软件源和 GitHub 下载通路。先下载并审阅所选分支的 [单文件安装器](install-warp-alpine.sh)，保存到 `/root`。已装旧版请先读迁移说明。
+适用 Alpine Linux x86_64 + OpenRC，root 执行，需能连 APK 源与 GitHub。
 
 ```sh
-cd /root && sh install-warp-alpine.sh all
-switch-quic credentials  # 仅在可信本机终端显示随机凭据，勿截图或贴入日志
+wget -qO /root/install-warp-alpine.sh https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh   && sh /root/install-warp-alpine.sh all
+```
+
+就这一行。下载 + 执行，装完直接可用。只想装一个模块就把 `all` 换成 `quic` 或 `warp`。
+
+装完拿参数：
+
+```sh
+switch-quic credentials    # 仅在可信本机终端显示，勿截图外传
 switch-quic health
-warpctl health
 ```
 
 | 参数 | 行为 |
@@ -38,6 +44,8 @@ warpctl health
 | `remove`、`uninstall` | 停止并移除受管理的 WARP、ShadowQUIC 程序和服务；保留配置、标记、备份、日志及可选模块 |
 
 安装器自动安装 Python 3、PyYAML、OpenRC、iproute2、procps、logrotate 等依赖。Python 用于安装和管理，不常驻转发。小内存机器请预留安装、备份与启动时的峰值空间。服务由 OpenRC supervise-daemon 管理。
+
+> 已装旧版或遇到「缺少归属标记」先读 [退出码 6](#exit6)，不要直接手放二进制到 `/usr/local/bin`。
 
 <a id="migration"></a>
 ## 从 e73d870 迁移
@@ -145,64 +153,40 @@ warpctl health                        # 另有 status / start / stop / restart /
 配置位于 `/etc/shadowquic/server-{direct,socks,hybrid}.yaml`，`last-mode` 选择当前模式。统一修改会重新序列化 YAML，注释可能丢失；切换、编辑、改密、改档和改日志都会启动或重启服务。模板初建权限 600。新装默认 warn，日志在 `/var/log/shadowquic-<模式>.log` 与 `/opt/warp-go/warp.log`。logrotate 在检查时超过 5 MiB 才轮转，压缩保留 3 份，并非硬性容量上限；确认 crond 和 periodic 调度有效。
 
 <a id="offline"></a>
-## 🚀 完整上手（从下载到能上网）
+## 🚀 装完怎么用
 
-一次跑通只需 3 步：**拷脚本 → 跑安装 → 拿参数填客户端**。下面按新手顺序排，每步都能直接粘。
-
-### 第 1 步：把安装器拷到 VPS
-
-有 SSH 就直接下，没 curl 用 wget（Alpine 自带 wget 要先 `apk add wget` 也可以）：
+### 第 1 步：装
 
 ```sh
-cd /root
-wget -O install-warp-alpine.sh \
-  https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh
-chmod +x install-warp-alpine.sh
-sh -n install-warp-alpine.sh    # 语法自检，无输出即正常
+wget -qO /root/install-warp-alpine.sh https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh   && sh /root/install-warp-alpine.sh quic
 ```
 
-没有 SSH、只在网页后台上操作？把仓库里 `install-warp-alpine.sh` 的内容全选复制，粘到 VPS 的 `nano /root/install-warp-alpine.sh` 里保存即可，效果一样。
-
-### 第 2 步：执行安装
+### 第 2 步：拿参数
 
 ```sh
-cd /root && sh install-warp-alpine.sh all
+switch-quic credentials
+switch-quic status
 ```
 
-- `all` = 先装 WARP 再装 ShadowQuic（推荐）
-- `quic` = 只装 ShadowQuic
-- `warp` = 只装 WARP
-
-前置条件：Alpine Linux **x86_64** + root + 能连 APK 源 + 能连 GitHub。脚本会自己 `apk add` 依赖、生成配置、注册 OpenRC 服务、设开机自启。全程无交互，跑完看最后几行。
-
-### 第 3 步：拿服务端参数
-
-```sh
-switch-quic credentials     # 输出 用户名 和 密码（随机生成）
-switch-quic status          # 确认 1443/UDP 监听中
-warpctl ip                  # 若装了 WARP，看出口 IP
-```
-
-拿到的参数固定为：
+服务端固定参数：
 
 | 项 | 值 |
 |---|---|
-| 地址 | `<你的VPS公网IP>:1443` |
-| 传输 | UDP（QUIC，不是 TCP） |
+| 地址 | `<VPS公网IP>:1443` |
+| 传输 | **UDP**（QUIC，不是 TCP） |
 | 用户名/密码 | `switch-quic credentials` 输出 |
 | SNI / server-name | `www.bing.com` |
 | alpn | `h3` |
 
-防火墙记得放 **UDP 1443**：
+放行 UDP 1443：
 
 ```sh
-# Alpine 本机没 ufw 时，云厂商安全组里放行 UDP 1443 即可
-iptables -A INPUT -p udp --dport 1443 -j ACCEPT
+iptables -A INPUT -p udp --dport 1443 -j ACCEPT    # 云厂商安全组也要放
 ```
 
-### 第 4 步：客户端怎么填
+### 第 3 步：客户端
 
-电脑端（Linux/macOS/Windows）：从 [shadowquic releases](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) 下对应架构包，写 `client.yaml`：
+从 [shadowquic releases](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) 下对应架构的二进制，写 `client.yaml`：
 
 ```yaml
 inbounds:
@@ -213,9 +197,9 @@ outbounds:
 - tag: proxy
   type: shadowquic
   addr: "<VPS公网IP>:1443"
-  username: "<switch-quic credentials 的用户名>"
-  password: "<switch-quic credentials 的密码>"
-  server-name: "www.bing.com"     # 必须和服务端 jls-upstream 一致
+  username: "<credentials 用户名>"
+  password: "<credentials 密码>"
+  server-name: "www.bing.com"     # 必须与服务端 jls-upstream 一致
   alpn: ["h3"]
   initial-mtu: 1300
   congestion-control: bbr
@@ -228,30 +212,22 @@ log-level: info
 
 ```sh
 shadowquic -c client.yaml
-# 验证：另开一个终端
-curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io/ip
+curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io/ip   # 能回 IP 就是通了
 ```
 
-安卓手机：下有 `aarch64-android` 或 `armv7-android` 资产，把同样的 YAML 推送到手机（`adb push client.yaml /sdcard/`），`shadowquic -c /sdcard/client.yaml` 跑起来，手机代理设 `127.0.0.1:1080`。
+安卓：下 `shadowquic-aarch64-android`（或 `armv7-android`），`shadowquic -c client.yaml` 后代理设 `127.0.0.1:1080`。
 
-### 第 5 步：装完必做的两项验收
+### 连不上按这个顺序查
 
-```sh
-switch-quic health      # RSS、CPU、磁盘、版本、模板检查
-switch-quic log         # 有报错就看这里
-```
-
-客户端侧 `curl --socks5-hostname` 能回 IP，就说明链路通了。回不来按下面顺：
-
-| 现象 | 先查这个 |
+| 现象 | 先看 |
 |---|---|
-| 客户端连不上 | UDP 1443 是否放行（云安全组+系统防火墙都要） |
+| 连不上 | UDP 1443 是否放行（安全组 + 系统防火墙） |
 | 握手失败 | `server-name` 是否 `www.bing.com`，`alpn` 是否 `h3` |
-| 认证失败 | 用户名密码是否 `switch-quic credentials` 原样拷的 |
-| 通了但没流量 | `switch-quic status` 看模式，`direct` 才是 VPS 直出 |
-| 想全流量走 WARP | `switch-quic socks`，再 `switch-quic health` 验出口 |
+| 认证失败 | 用户名密码是否原样拷 |
+| 通了没流量 | `switch-quic status` 看模式 |
+| 想全流量走 WARP | `switch-quic socks` 后 `switch-quic health` |
 
-### 常用管理命令
+### 管理命令
 
 ```sh
 switch-quic status|health|log|restart|stop|start
@@ -261,8 +237,6 @@ switch-quic profile small|balanced|fast
 quic-manager              # 交互菜单
 warpctl status|health|ip|restart|log
 ```
-
-下载遇阻、GitHub 直连不通的补充手段见 **[OFFLINE-DOWNLOAD.md](OFFLINE-DOWNLOAD.md)**（wget 断点续传、代理、中转机）。
 
 <a id="profiles"></a>
 ## 传输档位
