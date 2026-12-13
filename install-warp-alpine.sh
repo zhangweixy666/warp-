@@ -357,6 +357,18 @@ def check_proxy():
         require(False, "WARP SOCKS 请求失败", 4)
 
 
+def owns(txt, s):
+    """判断一段脚本是否指向本项目的管理器（含旧版写法）。"""
+    if MANAGED in txt:
+        return True
+    markers = (
+        ["warp-alpine-shadowquic.py", "shadowquic-daemon.sh", "switch-quic", "quic-manager"]
+        if s == SQ
+        else ["warp-alpine-warp-go.py", "warp-keepalive.sh", "warpctl", "warp-manager"]
+    )
+    return any(m in txt for m in markers) and "/usr/local/bin" in txt
+
+
 def adopt(s, root, svc, plus):
     """接管手动安装/旧版残留。只认能证明属于本项目的文件，其余一律拒绝。"""
     known = {B / SQ: SQ_SHA, B / "warp": WARP_SHA}
@@ -390,8 +402,9 @@ def adopt(s, root, svc, plus):
                  else ["warpctl", "warp-manager", "warp-keepalive.sh"]):
         path = B / name
         if path.exists():
+            txt = path.read_text(errors="ignore")
             require(
-                MANAGED in path.read_text(errors="ignore"),
+                MANAGED in txt or owns(txt, s),
                 f"{path} 不属于本项目，拒绝接管",
                 6,
             )
