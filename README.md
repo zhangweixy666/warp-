@@ -13,7 +13,7 @@
 [![ShadowQuic](https://img.shields.io/badge/QUIC-ShadowQuic-8a2be2?style=for-the-badge)](https://github.com/spongebob888/shadowquic)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
-[安装](#install) · [迁移](#migration) · [管理](#manage) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [完整上手](#offline)
+[安装](#install) · [迁移](#migration) · [管理](#manage) · [退出码6](#exit6) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [完整上手](#offline)
 
 </div>
 
@@ -46,6 +46,76 @@ warpctl health
 2. 旧版 WARP 用 cron 保活，没有独立归属标记。确认旧进程归自己管理，正常停止后，在下次定时任务前执行 `sh /root/install-warp-alpine.sh migrate-warp`。脚本核对原版程序和三个脚本的 SHA-256、唯一 cron 条目、注册文件及端口状态。只移除原版保活行，其他任务保留。未通过时请人工核实，不要盲目补标记。旧版备份在 `/var/lib/warp-alpine/legacy-*`。
 3. 只有 ShadowQUIC 时直接用 `quic`；两个模块都需要时在 WARP 迁移后执行 `all`。已有目录必须有 `.managed-by-warp-go`，已有 OpenRC 文件也须能识别。**不要覆盖其他项目的服务。**
 4. 已有 YAML 不会自动套新档位。缺失模板从当前或剩余模板继承入站、用户等，按标准出站重建；自定义 Lua/复杂拓扑需人工处理。缺 `last-mode` 时优先使用仍存在的模板。检查旧版默认密码，运行 `switch-quic passwd` 统一更新。多用户或启用 user-store 的配置请人工管理。
+
+<a id="exit6"></a>
+## 🚧 报错「缺少归属标记，拒绝修改」
+
+```
+错误: shadowquic 缺少归属标记，拒绝修改；参见 README 的迁移说明
+```
+
+这是**保护性拦截**（退出码 6），不是装坏了。脚本只接管自己创建的服务：只有 `<配置目录>/.managed-by-warp-go` 存在，或者目录根本不存在（全新安装）时才继续。目的就是不去覆盖 suoha-plus 等其他项目的同名目录。
+
+### 先分辨三种情况
+
+```sh
+# 1) 标记在不在
+ls -l /etc/shadowquic/.managed-by-warp-go /opt/warp-go/.managed-by-warp-go 2>&1
+
+# 2) 目录里有没有东西
+ls -la /etc/shadowquic/ 2>&1
+ls -la /opt/warp-go/ 2>&1
+
+# 3) 服务文件在不在、是不是本项目的
+ls -l /etc/init.d/shadowquic /etc/init.d/warp-go 2>&1
+```
+
+| 情况 | 特征 | 处理 |
+|---|---|---|
+| A 占位残留 | 目录在但基本是空的，没有标记 | 备份后清掉目录再装 |
+| B 本项目旧版残留 | 目录有配置但丢标记，服务文件里有 `managed: warp-alpine-v3` 或 `shadowquic-daemon.sh` | 补标记后重跑 |
+| C 真·别的项目 | 目录里有别人的 YAML/服务，或你确实在用另一个脚本 | 别动，换目录或人工合并 |
+| D 原版 cron WARP | 有 `/opt/warp-go/reg.json`，但无 `/etc/init.d/warp-go`，`warp-keepalive.sh` 存在 | 走 `migrate-warp` |
+
+### 情况 A：目录只是空壳/残留
+
+```sh
+# 先备份（万一里面有你没注意到的东西）
+mkdir -p /root/bak-$(date +%s) && cp -a /etc/shadowquic /root/bak-*/ 2>/dev/null
+tar czf /root/bak-shadowquic-$(date +%s).tar.gz /etc/shadowquic 2>/dev/null
+
+# 确认确实只是空壳后再删
+rm -rf /etc/shadowquic
+cd /root && sh install-warp-alpine.sh quic
+```
+
+`/opt/warp-go` 同理：`rm -rf /opt/warp-go` 后跑 `sh install-warp-alpine.sh warp`。
+
+### 情况 B：本项目残留，只丢了标记
+
+确认服务文件确实是本项目的（`grep -q 'managed: warp-alpine-v3' /etc/init.d/shadowquic && echo 我方`），再补标记：
+
+```sh
+touch /etc/shadowquic/.managed-by-warp-go
+chmod 600 /etc/shadowquic/.managed-by-warp-go
+cd /root && sh install-warp-alpine.sh quic
+```
+
+`/opt/warp-go/.managed-by-warp-go` 同理。**只在你确认归属后才补，不要为了跳过报错盲 touch**。
+
+### 情况 D：原版 cron WARP
+
+```sh
+cd /root && sh install-warp-alpine.sh migrate-warp
+```
+
+它要求：`/opt/warp-go/reg.json` 存在、`/etc/init.d/warp-go` 不存在、四个旧文件 sha256 完全匹配 e73d870、crontab 里唯一一条 `warp-keepalive.sh` 任务、且 1080 端口已停。任一不满足就会拒绝，此时按提示人工核实。
+
+### 顺带提醒
+
+- `quic` 报错不影响已装好的 WARP，`all` 里也不会因此回滚 WARP。
+- 报错前已执行过 `apk add`，依赖已就位，修好归属后重跑会跳过这部分。
+- 全程不要用 `pkill -9` + `rm -rf` 组合清服务；停服务用 `rc-service shadowquic stop`。
 
 <a id="manage"></a>
 ## 🧰 管理命令
