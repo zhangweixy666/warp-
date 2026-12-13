@@ -53,7 +53,8 @@ esac
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 if [ "$ACTION" != remove ] && [ "$ACTION" != uninstall ]; then
-    apk add --no-cache python3 py3-yaml curl ca-certificates iproute2 procps logrotate nano bash jq dialog openrc
+    set -- python3 py3-yaml curl ca-certificates iproute2 procps logrotate nano bash jq dialog openrc
+    apk add --no-cache "$@" || { sleep 2; apk add --no-cache "$@"; }
 fi
 TMPDIR=$(mktemp -d /tmp/warp-alpine.XXXXXXXX)
 trap 'rm -rf "$TMPDIR"' EXIT
@@ -157,7 +158,7 @@ def fetch(url, target, expected):
     require(digest(target) == expected, "SHA-256 不匹配: " + target.name, 5)
 
 
-def binary(service, tmp):
+def release(service):
     if service == WG:
         p = B / "warp"
         sha = WARP_SHA
@@ -173,6 +174,13 @@ def binary(service, tmp):
         url = f"https://github.com/spongebob888/shadowquic/releases/download/v{tag}/{ASSET}"
         sha = SQ_SHA if tag == "0.4.15" else os.getenv("SHADOWQUIC_SHA256", "")
         require(re.fullmatch("[a-f0-9]{64}", sha), "其他版本必须指定 SHADOWQUIC_SHA256", 5)
+    return p, sha, url
+
+
+def binary(service, tmp):
+    p, sha, url = release(service)
+    if service == SQ:
+        tag = url.split('/')[-2].removeprefix('v')
     if (
         p.is_file()
         and digest(p) == sha
@@ -225,9 +233,15 @@ def fresh():
 
 
 def inbound(c):
+    require(isinstance(c, dict), "配置为空或不是映射", 3)
     a = c.get("inbounds", [])
     require(
-        len(a) == 1 and a[0].get("type") == "shadowquic" and a[0].get("users"),
+        isinstance(a, list) and len(a) == 1 and isinstance(a[0], dict)
+        and a[0].get("type") == "shadowquic" and isinstance(a[0].get("users"), list)
+        and a[0]["users"] and all(isinstance(u, dict) and u.get("username") and u.get("password") for u in a[0]["users"])
+        and isinstance(a[0].get("bind-addr"), str) and ":" in a[0]["bind-addr"]
+        and a[0]["bind-addr"].rsplit(":", 1)[1].isdigit()
+        and 0 < int(a[0]["bind-addr"].rsplit(":", 1)[1]) <= 65535,
         "仅支持单 ShadowQUIC 入站模板",
         3,
     )
@@ -275,11 +289,26 @@ def configs():
     m = mode()
     existing = {i: load(conf(i)) for i in MODES if conf(i).exists()}
     base = existing.get(m) or next(iter(existing.values()), None) or fresh()
-    changes = {conf(i): (encode(routed(base, i)), 0o600) for i in MODES if i not in existing}
+    changes = {}
     if not (Q / "last-mode").exists():
         changes[Q / "last-mode"] = (m + "\n", 0o600)
-    if any(u.get("password") == "changeme" for c in existing.values() for u in inbound(c)["users"]):
-        print("警告：旧配置仍有默认密码，请立即运行 switch-quic passwd。")
+    replacement = None
+    for i in MODES:
+        c = copy.deepcopy(existing[i]) if i in existing else routed(base, i)
+        ib = inbound(c)
+        if any(u.get("password") == "changeme" for u in ib["users"]):
+            require(len(ib["users"]) == 1 and not ib.get("user-store") and ib["users"][0].get("username") == "user1",
+                    "非标准配置含默认密码，请先修改", 3)
+            if replacement is None:
+                replacement = {"username": "u" + secrets.token_hex(4), "password": secrets.token_urlsafe(24)}
+            ib["users"][0].update(replacement)
+            changes[conf(i)] = (encode(c), 0o600)
+        elif i not in existing:
+            changes[conf(i)] = (encode(c), 0o600)
+        elif conf(i).stat().st_mode & 0o077:
+            changes[conf(i)] = (conf(i).read_bytes(), 0o600)
+    if replacement:
+        print("检测到旧版默认凭据；安装成功后请用 switch-quic credentials 查看新凭据并更新客户端。")
     return changes
 
 
@@ -327,14 +356,14 @@ def listening(s, m):
 
 
 def ready(s, m):
-    for _ in range(12):
+    for _ in range(40):
         time.sleep(0.5)
         if rc(s, "status") and listening(s, m):
             return True
     return False
 
 
-def proxy():
+def proxy(url="https://ipv4.icanhazip.com"):
     return out(
         "curl",
         "--noproxy",
@@ -344,142 +373,97 @@ def proxy():
         "10",
         "--proxy",
         "socks5h://127.0.0.1:1080",
-        "https://ipv4.icanhazip.com",
+        url,
     )
 
 
 def check_proxy():
     import ipaddress
 
-    try:
-        return str(ipaddress.ip_address(proxy()))
-    except (ValueError, subprocess.SubprocessError):
-        require(False, "WARP SOCKS 请求失败", 4)
+    for url in ("https://ipv4.icanhazip.com", "https://api.ipify.org"):
+        try:
+            return str(ipaddress.IPv4Address(proxy(url)))
+        except (ValueError, subprocess.SubprocessError):
+            continue
+    require(False, "WARP SOCKS 请求失败（两个 IPv4 回显站均不可用）", 4)
 
 
-def owns(txt, s):
-    """判断一段脚本是否属于本项目（含 e73d870 旧版写法）。"""
-    if MANAGED in txt:
-        return True
-    if s == SQ:
-        # 新版管理器 / 旧版 daemon 均引用 shadowquic 二进制或本项目路径
-        return (
-            ("/usr/local/bin/shadowquic" in txt or "/etc/shadowquic" in txt)
-            and ("switch-quic" in txt or "quic-manager" in txt or "shadowquic-daemon.sh" in txt
-                 or "-c /etc/shadowquic" in txt)
-        )
-    # WARP：新版引用 warp-alpine-warp-go.py；旧版引用 /opt/warp-go、warp -ip、ShadowQuic 面板
-    marks = ("warp-alpine-warp-go.py", "warp-keepalive.sh", "-ip", "warpctl",
-             "warp-manager", "/opt/warp-go", "/etc/shadowquic")
-    return any(m in txt for m in marks) and ("warp" in txt or "shadowquic" in txt)
-
-
-def adopt(s, root, svc, plus):
-    """接管手动安装/旧版残留。只认能证明属于本项目的文件，其余一律拒绝。"""
-    known = {B / SQ: SQ_SHA, B / "warp": WARP_SHA}
-    if svc.exists():
-        txt = svc.read_text(errors="ignore")
-        require(
-            MANAGED in txt or 'command="/usr/local/bin/shadowquic-daemon.sh"' in txt,
-            f"服务文件 {svc} 不属于本项目，拒绝接管",
-            6,
-        )
-    if root.exists():
-        require(root.is_dir(), f"{root} 不是目录", 6)
-        if s == SQ:
-            known_files = {conf(m).name for m in MODES} | {"last-mode"}
-        else:
-            known_files = {"reg.json", "warp.log", MARK}
-        for item in root.iterdir():
-            # 放行：已知配置、隐藏文件、以及本项目自己产生的备份后缀
-            ok = (
-                item.name in known_files
-                or item.name.startswith(("bak", "."))
-                or item.name.endswith((".save", ".bak", ".old"))
-                or ".save" in item.name
-                or ".bak" in item.name
-            )
-            require(ok, f"{root} 含未知文件 {item.name}，不属于本项目，拒绝接管", 6)
-    for path, sha in known.items():
-        if path.exists():
-            if digest(path) == sha:
-                continue
-            ver = ""
-            try:
-                ver = out(str(path), "-V").strip()
-            except Exception:
-                pass
-            want = os.getenv("SHADOWQUIC_VERSION", "0.4.15") if path.name == SQ else "warp v1"
-            msg = (
-                str(path) + " 已存在但不是本项目版本（" + (ver or "无法识别") + "，期望 " + want + "）\n"
-                "  → 升级安装：mv " + str(path) + " " + str(path) + ".old-$(date +%s) 后重跑本脚本\n"
-                "  → 或指定版本：SHADOWQUIC_VERSION=... SHADOWQUIC_SHA256=... sh 本脚本 quic"
-            )
-            require(False, msg, 6)
-    for name in (["shadowquic-daemon.sh", "quic-manager", "switch-quic"] if s == SQ
-                 else ["warpctl", "warp-manager", "warp-keepalive.sh"]):
-        path = B / name
-        if path.exists():
-            txt = path.read_text(errors="ignore")
-            require(
-                MANAGED in txt or owns(txt, s),
-                f"{path} 不属于本项目，拒绝接管",
-                6,
-            )
-    stamp = time.strftime("%Y%m%d%H%M%S")
-    saved = D / ("adopt-" + s + "-" + stamp)
-    saved.mkdir(parents=True, mode=0o700, exist_ok=True)
-    names = (["shadowquic-daemon.sh", "quic-manager", "switch-quic"] if s == SQ
-             else ["warpctl", "warp-manager", "warp-keepalive.sh"])
-    for path in [root, svc] + list(plus) + [B / n for n in names]:
-        if path.is_file():
-            shutil.copy2(path, saved / path.name)
-    if root.exists() and any(root.iterdir()):
-        shutil.copytree(root, saved / root.name, dirs_exist_ok=True)
-    if not root.exists():
-        root.mkdir(parents=True, mode=0o700)
-    atomic(root / MARK, MANAGED + "\n")
-    print(f"[i] 已接管手动安装残留（{s}），原文件备份于 {saved}", file=sys.stderr)
+LEGACY = {'warp-keepalive.sh': 'c93e3db93b8bee7a77ab528125c05faeb5adabda6d6d8d116f1e04205d88b2d0',
+    'shadowquic': 'f73fceabe32b37882493ac19623d4b5474dba09b6a89dcd1beeb5ee31be1f3d3',
+    'shadowquic-daemon.sh': 'f478d65d8951de507c4428cfda1b41d1072ebcf0e51c19ec088cb8215f40184c',
+    'switch-quic': '7a70b549a859806962588f647d21bce5171260b4c8230c71aca1397c68d29668',
+    'warpctl': '640797bbc2fe11eadd961db6816c6fb8fc08f5ba0bf3939aadeaf42bf6cb1521',
+    'warp-manager': '414250ca668308ea589e97b2b28aa11c0bf5ff462168a61514a02e95f5128453',
+    'quic-manager': 'e3949b011b5f81b0244bb7e36d88314d55bf3a5c5b08fa82d9306e40de627a9a'}
+SQ_OLD = "498c1b935c61a1e9c44f593c530bf8a666b9290598eb35202c5ab45760181b46"  # upstream v0.4.12 x86_64 musl
 
 
 def guard(s, install=False):
+    """Read-only, scoped to one service. No marker or backup before commit."""
     root = Q if s == SQ else W
-    svc = I / s
     mark = root / MARK
-    legacy = (
-        s == SQ
-        and svc.is_file()
-        and 'command="/usr/local/bin/shadowquic-daemon.sh"' in svc.read_text()
-    )
-    plus = (
-        [B / SQ, B / "shadowquic-daemon.sh", B / "quic-manager", B / "switch-quic"]
-        if s == SQ
-        else [B / "warp", B / "warp-manager", B / "warpctl", B / "warp-keepalive.sh"]
-    )
-    for p in [root, mark, svc, L / ("warp-alpine-" + s), *plus]:
-        require(not p.is_symlink(), "拒绝符号链接 " + str(p), 6)
-    plus.extend([B / ("warp-alpine-" + s + ".py"), L / ("warp-alpine-" + s)])
-    if s == WG:
-        plus.append(B / "warp-alpine-daemon.sh")
-    for path in plus:
-        require(not path.is_symlink(), "拒绝符号链接 " + str(path), 6)
-    if not mark.is_file():
-        if not install:
-            require(False, f"{s} 缺少归属标记，拒绝修改；参见 README 的迁移说明", 6)
-        # 全新安装：目标路径必须干净
-        if not root.exists() and not any(p.exists() for p in [svc, *plus]):
-            return
-        # 自动接管：只认本项目已知摘要/标记的残留，其余仍然拒绝
-        adopt(s, root, svc, plus)
-    if svc.exists():
-        require(MANAGED in svc.read_text() or legacy, "服务文件不属于本项目", 6)
-    if s == SQ:
-        for p in [Q / "last-mode", *(conf(m) for m in MODES)]:
-            require(not p.is_symlink(), "配置路径为符号链接", 6)
+    exe = B / (SQ if s == SQ else "warp")
+    names = ("switch-quic", "quic-manager") if s == SQ else ("warpctl", "warp-manager", "warp-keepalive.sh")
+    generated = service(s)
+    manager = B / ("warp-alpine-" + s + ".py")
+    others = [*generated, manager, *(B / n for n in names)]
+    require(not root.is_symlink() and (not root.exists() or root.is_dir()), f"目录异常 {root}", 6)
+    data = [Q / "last-mode", *(conf(m) for m in MODES)] if s == SQ else [W / "reg.json", W / "warp.log"]
+    for p in [mark, exe, *others, *data]:
+        require(not p.is_symlink() and (not p.exists() or p.is_file()), f"拒绝链接或非常规文件 {p}", 6)
+    managed = mark.is_file()
+    if not managed:
+        require(install, f"{s} 缺少归属标记，请运行安装器", 6)
+        allowed = {p.name for p in data}
+        for item in root.iterdir() if root.exists() else ():
+            ok = item.name in allowed or any(
+                re.fullmatch(re.escape(n) + r'\.(?:save|bak|old)(?:[._-]?[0-9][0-9._-]*)?', item.name)
+                for n in allowed
+            )
+            require(ok and not item.is_symlink() and item.is_file(), f"含未知文件 {item}，保留原状", 6)
+    if install:
+        _, desired, _ = release(s)
+        if exe.exists():
+            actual = digest(exe)
+            trusted = {WARP_SHA} if s == WG else {SQ_SHA, SQ_OLD, desired}
+            require(actual in trusted, f"{exe} 未知 SHA-256 {actual}，未执行或替换；请核实来源", 6)
+    for p in others:
+        if not p.exists():
+            continue
+        if p in generated and p.read_bytes() == generated[p][0].encode():
+            continue
+        if p.name in LEGACY and digest(p) == LEGACY[p.name]:
+            continue
+        txt = p.read_text(errors="replace")
+        if p == manager:
+            ok = txt.startswith("# Managed Alpine deployment.") and ('MANAGED = "' + MANAGED + '"') in txt
+        else:
+            ok = MANAGED in txt.splitlines()[:3]
+        require(ok, f"{p} 不属于本项目，拒绝接管", 6)
+    return not managed and (root.exists() or any(p.exists() for p in [exe, *others]))
+
+
+def snapshot_legacy(s):
+    # Preserve distinct paths even when bin, service and config have the same basename.
+    root = Q if s == SQ else W
+    names = (SQ, "switch-quic", "quic-manager") if s == SQ else ("warp", "warpctl", "warp-manager", "warp-keepalive.sh")
+    saved = Path(tempfile.mkdtemp(prefix="adopt-" + s + "-", dir=D))
+    files = [*service(s), B / ("warp-alpine-" + s + ".py"), *(B / n for n in names)]
+    if root.exists():
+        files.extend(root.iterdir())
+    for p in files:
+        if not p.exists():
+            continue
+        require(p.is_file() and not p.is_symlink(), f"备份路径异常 {p}", 6)
+        copy = saved / p.relative_to('/')
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, copy)
+        require(digest(p) == digest(copy), f"备份校验失败 {p}", 5)
+    print("旧版备份:", saved)
 
 
 def transact(s, changes, target=None, enable=False):
-    guard(s, enable)
+    adopting = guard(s, enable)
     old = mode() if s == SQ else "direct"
     dest = target or old
     require(dest in MODES, "非法模式", 2)
@@ -489,8 +473,11 @@ def transact(s, changes, target=None, enable=False):
             load(conf(dest))
         if dest != "direct":
             check_proxy()
+    if adopting:
+        snapshot_legacy(s)
     category = "upgrade" if enable else "config"
     group = D / category
+    require(not group.is_symlink(), "备份目录为链接", 6)
     group.mkdir(exist_ok=True)
     snap = Path(tempfile.mkdtemp(prefix=s + "-", dir=group))
     prior = {}
@@ -620,9 +607,23 @@ def wrapper(s, action):
     )
 
 
-def install(s, tmp):
+def prepare(s, tmp):
     root = Q if s == SQ else W
     guard(s, True)
+    if s == WG and (B / "warp-keepalive.sh").exists():
+        cron = run("crontab", "-l", capture_output=True, check=False)
+        require(cron.returncode == 0 or "no crontab" in cron.stderr.lower() or "no such file" in cron.stderr.lower(),
+                "无法核对旧版 crontab", 6)
+        require(not any("warp-keepalive.sh" in line and not line.lstrip().startswith("#")
+                        for line in cron.stdout.splitlines()), "检测到旧版 cron 保活，请先按 README 执行 migrate-warp", 6)
+    if not (I / s).exists() or not rc(s, "status"):
+        port = 1080
+        if s == SQ:
+            active = conf(mode())
+            active = active if active.exists() else next((conf(m) for m in MODES if conf(m).exists()), None)
+            port = int(inbound(load(active))["bind-addr"].rsplit(":", 1)[1]) if active else 1443
+        require(not out("ss", "-H", "-lun" if s == SQ else "-ltn", "sport", "=", ":" + str(port)),
+                f"{s} 端口 {port} 被非本服务进程占用，请确认并正常停止原进程后重试", 4)
     changes = binary(s, tmp)
     changes.update(service(s))
     changes[root / MARK] = (MANAGED + "\n", 0o600)
@@ -648,6 +649,11 @@ def install(s, tmp):
         )
     for cmd, action in commands.items():
         changes[B / cmd] = (wrapper(s, action), 0o755)
+    return changes, first
+
+
+def install(s, tmp, prepared=None):
+    changes, first = prepared if prepared is not None else prepare(s, tmp)
     transact(s, changes, enable=True)
     if first:
         print(
@@ -833,6 +839,7 @@ def migrate():
     saved.mkdir(mode=0o700)
     for name in expected:
         shutil.copy2(B / name, saved / name)
+        require(digest(saved / name) == expected[name], "迁移备份校验失败", 5)
     atomic(saved / "crontab", old)
     # Require a maintenance stop by the owner; never kill an unclaimed process.
     require(
@@ -865,6 +872,7 @@ def main(action, *args):
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     if action in ("menu", "panel"):
         return menu(action == "panel")
+    require(not D.is_symlink() and not (D / "lock").is_symlink(), "状态目录或锁文件为链接", 6)
     D.mkdir(parents=True, exist_ok=True)
     D.chmod(0o700)
     with (D / "lock").open("a") as lock:
@@ -880,8 +888,10 @@ def main(action, *args):
         for s in services:
             guard(s, True)
         with tempfile.TemporaryDirectory(dir=D) as tmp:
+            # Validate QUIC first, before requesting a new external WARP registration.
+            plans = {s: prepare(s, Path(tmp)) for s in reversed(services)}
             for s in services:
-                install(s, Path(tmp))
+                install(s, Path(tmp), plans[s])
 
 
 if __name__ == "__main__":
@@ -896,7 +906,7 @@ python3 -I "$TMPDIR/manager.py" "$ACTION"
 case "$ACTION" in remove|uninstall) exit 0;; esac
 setup_sb_switches() {
     # sing-box 开关脚本
-    cat > /usr/local/bin/sb-on << 'SBON'
+    cat > "$TMPDIR/optional/sb-on" << 'SBON'
 #!/bin/sh
 set -eu
 CONFIG=/etc/sing-box/config.json
@@ -921,9 +931,8 @@ else
     exit 1
 fi
 SBON
-    chmod +x /usr/local/bin/sb-on
 
-    cat > /usr/local/bin/sb-off << 'SBOFF'
+    cat > "$TMPDIR/optional/sb-off" << 'SBOFF'
 #!/bin/sh
 set -eu
 CONFIG=/etc/sing-box/config.json
@@ -948,8 +957,7 @@ else
     exit 1
 fi
 SBOFF
-    chmod +x /usr/local/bin/sb-off
-    cat > /usr/local/bin/sb-restart << 'SBRESTART'
+    cat > "$TMPDIR/optional/sb-restart" << 'SBRESTART'
 #!/bin/sh
 set -eu
 B=/usr/local/bin/sing-box
@@ -967,13 +975,12 @@ else
     exit 1
 fi
 SBRESTART
-    chmod +x /usr/local/bin/sb-restart
 
 
 }
 # ---------- 可选 sing-box 1.13.14 模块 ----------
 setup_singbox_commands() {
-    cat > /usr/local/bin/singbox-install << 'SBI'
+    cat > "$TMPDIR/optional/singbox-install" << 'SBI'
 #!/bin/sh
 set -eu
 M=/usr/local/bin/singbox-manager.sh
@@ -1021,9 +1028,8 @@ fi
 echo "[✓] sing-box 模块安装完成"
 echo "可用命令: singbox-manager singbox-status singbox-restart"
 SBI
-    chmod +x /usr/local/bin/singbox-install
 
-    cat > /usr/local/bin/singbox-manager << 'SBM'
+    cat > "$TMPDIR/optional/singbox-manager" << 'SBM'
 #!/bin/sh
 set -eu
 M=/usr/local/bin/singbox-manager.sh
@@ -1036,9 +1042,8 @@ if [ ! -x "$M" ]; then
 fi
 exec "$M" "$@"
 SBM
-    chmod +x /usr/local/bin/singbox-manager
 
-    cat > /usr/local/bin/singbox-status << 'SBS'
+    cat > "$TMPDIR/optional/singbox-status" << 'SBS'
 #!/bin/sh
 set +e
 echo "=== sing-box 状态 ==="
@@ -1055,9 +1060,8 @@ else
 fi
 rc-service sing-box status 2>/dev/null || true
 SBS
-    chmod +x /usr/local/bin/singbox-status
 
-    cat > /usr/local/bin/singbox-restart << 'SBR'
+    cat > "$TMPDIR/optional/singbox-restart" << 'SBR'
 #!/bin/sh
 set -eu
 B=/usr/local/bin/sing-box
@@ -1075,9 +1079,8 @@ else
     exit 1
 fi
 SBR
-    chmod +x /usr/local/bin/singbox-restart
 
-    cat > /usr/local/bin/singbox-backup << 'SBB'
+    cat > "$TMPDIR/optional/singbox-backup" << 'SBB'
 #!/bin/sh
 set -eu
 C=/etc/sing-box/config.json
@@ -1089,9 +1092,8 @@ cp -p "$C" "$D/config.json.$T"
 [ ! -f /etc/sing-box/params.env ] || cp -p /etc/sing-box/params.env "$D/params.env.$T"
 echo "[✓] 已备份: $D/config.json.$T"
 SBB
-    chmod +x /usr/local/bin/singbox-backup
 
-    cat > /usr/local/bin/singbox-restore << 'SBRST'
+    cat > "$TMPDIR/optional/singbox-restore" << 'SBRST'
 #!/bin/sh
 set -eu
 D=/etc/sing-box/backups
@@ -1109,21 +1111,18 @@ else
     exit 1
 fi
 SBRST
-    chmod +x /usr/local/bin/singbox-restore
 
-    cat > /usr/local/bin/singbox-warp-on << 'SBWO'
+    cat > "$TMPDIR/optional/singbox-warp-on" << 'SBWO'
 #!/bin/sh
 exec /usr/local/bin/sb-on
 SBWO
-    chmod +x /usr/local/bin/singbox-warp-on
 
-    cat > /usr/local/bin/singbox-warp-off << 'SBWF'
+    cat > "$TMPDIR/optional/singbox-warp-off" << 'SBWF'
 #!/bin/sh
 exec /usr/local/bin/sb-off
 SBWF
-    chmod +x /usr/local/bin/singbox-warp-off
 
-    cat > /usr/local/bin/singbox-remove << 'SBRM'
+    cat > "$TMPDIR/optional/singbox-remove" << 'SBRM'
 #!/bin/sh
 set -eu
 rc-service sing-box stop 2>/dev/null || true
@@ -1136,12 +1135,25 @@ rm -f /usr/local/bin/singbox-warp-on /usr/local/bin/singbox-warp-off /usr/local/
 echo "[✓] sing-box 程序和服务已删除"
 echo "配置、证书和备份仍保留在 /etc/sing-box/"
 SBRM
-    chmod +x /usr/local/bin/singbox-remove
 }
 
 
 if [ "$ACTION" = all ]; then
+    mkdir "$TMPDIR/optional"
     setup_sb_switches
     setup_singbox_commands
+    for src in "$TMPDIR"/optional/*; do
+        dst=/usr/local/bin/${src##*/}
+        if [ -L "$dst" ] || [ -e "$dst" ]; then
+            if [ ! -L "$dst" ] && [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+                [ -x "$dst" ] || chmod 755 "$dst"
+            else
+                echo "[!] 保留已有可选命令，未覆盖：$dst" >&2
+            fi
+            continue
+        fi
+        sh -n "$src" && chmod 755 "$src" || exit 1
+        mv "$src" "$dst"
+    done
 fi
 echo "[OK] $ACTION 安装和服务检查完成"

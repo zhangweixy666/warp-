@@ -71,12 +71,122 @@ class Test(unittest.TestCase):
     def test_guard(self):
         a = self.a
         (a.Q / a.MARK).unlink()
+        a.guard(a.SQ, True)
+        self.assertFalse((a.Q / a.MARK).exists())
+        (a.Q / "foreign").touch()
         with self.assertRaises(SystemExit):
             a.guard(a.SQ, True)
         (a.Q / a.MARK).touch()
         (a.I / a.SQ).write_text("# foreign")
         with self.assertRaises(SystemExit):
             a.guard(a.SQ)
+
+    def test_cross_service_and_no_side_effects(self):
+        a = self.a
+        (a.Q / a.MARK).unlink()
+        (a.B / a.SQ).write_bytes(b'unknown')
+        with patch.object(a, 'out') as call:
+            a.guard(a.WG, True)
+            with self.assertRaises(SystemExit) as err:
+                a.guard(a.SQ, True)
+            self.assertEqual(err.exception.code, 6)
+            call.assert_not_called()
+        self.assertFalse((a.W / a.MARK).exists())
+        self.assertFalse(list(a.D.iterdir()))
+
+    def test_unknown_and_symlink(self):
+        a = self.a
+        (a.Q / a.MARK).unlink()
+        old = a.Q / 'server-direct.yaml.save'
+        old.write_text('backup')
+        a.guard(a.SQ, True)
+        for path in (a.Q / '.unrelated', a.Q / 'strange.bak', a.Q / 'server-direct.yaml.bak.exe'):
+            path.touch()
+            with self.assertRaises(SystemExit):
+                a.guard(a.SQ, True)
+            path.unlink()
+        a.conf('direct').symlink_to(old)
+        with self.assertRaises(SystemExit):
+            a.guard(a.SQ, True)
+        self.assertFalse((a.Q / a.MARK).exists())
+
+    def test_default_password_migration(self):
+        a = self.a
+        c = a.fresh()
+        a.inbound(c)['users'] = [dict(username='user1', password='changeme')]
+        a.atomic(a.conf('direct'), a.encode(c))
+        self.put(a.configs())
+        users = [a.inbound(a.load(a.conf(m)))['users'][0] for m in a.MODES]
+        self.assertEqual(users, [users[0]] * 3)
+        self.assertNotEqual(users[0]['password'], 'changeme')
+        self.assertFalse(a.configs())
+
+    def test_old_release_backup_and_retry(self):
+        a = self.a
+        (a.Q / a.MARK).unlink()
+        exe, svc = a.B / a.SQ, a.I / a.SQ
+        exe.write_bytes(b'old')
+        svc.write_text(a.MANAGED)
+        a.SQ_OLD = a.digest(exe)
+        new = self.root / 'candidate'
+        new.write_bytes(b'new')
+        a.SQ_SHA = a.digest(new)
+        with patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', side_effect=[False, True, True]), patch.object(a, 'out', return_value='shadowquic 0.4.15'), patch.object(a, 'run'), patch.object(a, 'fetch', side_effect=lambda u,p,h: p.write_bytes(new.read_bytes())):
+            tmp = self.root / 'stage'
+            tmp.mkdir()
+            with self.assertRaises(SystemExit):
+                a.install(a.SQ, tmp)
+            self.assertEqual(exe.read_bytes(), b'old')
+            self.assertFalse((a.Q / a.MARK).exists())
+            a.install(a.SQ, tmp)
+            self.assertEqual(exe.read_bytes(), b'new')
+            snap = next(a.D.glob('adopt-*'))
+            self.assertEqual((snap / exe.relative_to('/')).read_bytes(), b'old')
+            self.assertEqual((snap / svc.relative_to('/')).read_text(), a.MANAGED)
+
+    def test_all_twice(self):
+        a = self.a
+        (a.Q / a.MARK).unlink()
+        a.Q.rmdir()
+        a.W.rmdir()
+        import hashlib
+        a.WARP_SHA = a.SQ_SHA = hashlib.sha256(b'fixture').hexdigest()
+        def run(*args, **kw):
+            if '-reg' in args:
+                (kw['cwd'] / 'reg.json').write_text('{"id":"fixture"}')
+        def out(*args):
+            return 'shadowquic 0.4.15' if '-V' in args else ''
+        with patch.object(a.os, 'geteuid', return_value=0), patch.dict(os.environ), patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', return_value=True), patch.object(a, 'check_proxy'), patch.object(a, 'out', side_effect=out), patch.object(a, 'run', side_effect=run), patch.object(a, 'fetch', side_effect=lambda u,p,h: p.write_bytes(b'fixture')) as fetch:
+            a.main('all')
+            before = [a.conf(m).read_bytes() for m in a.MODES]
+            a.main('all')
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(before, [a.conf(m).read_bytes() for m in a.MODES])
+            for root in [a.W, a.Q]:
+                self.assertTrue((root / a.MARK).exists())
+
+    def test_prepare_failure_stops_both(self):
+        a = self.a
+        (a.Q / a.MARK).unlink()
+        with patch.object(a.os, 'geteuid', return_value=0), patch.dict(os.environ), patch.object(a, 'prepare', side_effect=[({}, False), SystemExit(5)]), patch.object(a, 'transact') as commit:
+            with self.assertRaises(SystemExit):
+                a.main('all')
+            commit.assert_not_called()
+        for root in [a.W, a.Q]:
+            self.assertFalse((root / a.MARK).exists())
+
+    def test_ip_fallback(self):
+        a = self.a
+        with patch.object(a, 'proxy', side_effect=['bad', '192.0.2.1']):
+            self.assertEqual(a.check_proxy(), '192.0.2.1')
+
+    def test_custom_release(self):
+        a = self.a
+        (a.Q / a.MARK).unlink()
+        exe = a.B / a.SQ
+        exe.write_bytes(b'custom')
+        with patch.dict(os.environ, SHADOWQUIC_VERSION='v0.4.16', SHADOWQUIC_SHA256=a.digest(exe)):
+            a.guard(a.SQ, True)
 
     def test_rollback(self):
         a = self.a
@@ -104,6 +214,41 @@ class Test(unittest.TestCase):
         with patch.object(a, "run"):
             with self.assertRaises(SystemExit):
                 a.fetch("unused", p, "0" * 64)
+
+    def test_readme_installer(self):
+        import hashlib
+        import shlex
+        readme = (script.parent / 'README.md').read_text()
+        expected = hashlib.sha256(script.read_bytes()).hexdigest()
+        url = 'https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh'
+        # Check the exact documented pipeline before running only its sandboxed copy.
+        line = '''(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" URL; echo "SHA  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)'''
+        line = line.replace('URL', url).replace('SHA', expected)
+        self.assertEqual([s for s in readme.splitlines() if 'wget ' in s], [line],
+                         'Update the README command and SHA-256 together with the installer')
+        good = b'#!/bin/sh\necho "$1" > sample-ran\n'
+        bad = b'#!/bin/sh\nif then;fi\n'
+        for name, content, code in [('interrupt',good[:8],1), ('bad-hash',b'wrong',0),
+                                    ('bad-syntax',bad,0), ('ok',good,0)]:
+            with self.subTest(name=name):
+                root = self.root / name
+                root.mkdir()
+                (root / 'sample').write_bytes(content)
+                dst = root / script.name
+                dst.write_bytes(b'keep')
+                fixture = bad if name == 'bad-syntax' else good
+                cmd = line.replace('cd /root', 'cd ' + shlex.quote(str(root)))
+                cmd = cmd.replace(expected, hashlib.sha256(fixture).hexdigest())
+                cmd = 'wget() { cat sample > "$4"; return ' + str(code) + '; }; ' + cmd
+                result = subprocess.run(['sh', '-c', cmd], cwd=root, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, name == 'ok', result.stderr)
+                self.assertEqual(dst.read_bytes(), good if name == 'ok' else b'keep')
+                self.assertFalse(list(root.glob('warp.*')))
+                ran = root / 'sample-ran'
+                if name == 'ok':
+                    self.assertEqual(ran.read_text(), 'all\n')
+                else:
+                    self.assertFalse(ran.exists())
 
     def test_shell(self):
         a = self.a
@@ -309,7 +454,7 @@ class Test(unittest.TestCase):
     def test_entrypoints(self):
         a = self.a
         a.W.rmdir()
-        with patch.object(a, "install") as install, patch.object(
+        with patch.object(a, "prepare", return_value=({}, False)), patch.object(a, "install") as install, patch.object(
             a, "manage"
         ) as manage, patch.object(a.os, "geteuid", return_value=0), patch.dict(os.environ):
             a.main("warp")

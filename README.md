@@ -20,20 +20,23 @@
 <a id="install"></a>
 ## ⚡ 30 秒上手
 
-适用 Alpine Linux x86_64 + OpenRC，root 执行，需能连 APK 源与 GitHub。
+**Alpine Linux x86_64 / AMD64，已运行 OpenRC，使用 root 登录。** 需要可访问 APK 源、GitHub Releases 和 WARP 注册服务。请整行复制，不要手动下载或替换二进制。升级会重启服务，先保留独立 SSH 连接。
 
 ```sh
-wget -qO /root/install-warp-alpine.sh https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh   && sh /root/install-warp-alpine.sh all
+(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "1302f2ac8f378bbc7febba9496c5265a50d086bffdc31cc476a96a4ea1b5d978  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
 ```
 
-就这一行。下载 + 执行，装完直接可用。只想装一个模块就把 `all` 换成 `quic` 或 `warp`。
+这一行先下载到临时文件，校验本版 SHA-256 和 Shell 语法，再保存为 `/root/install-warp-alpine.sh` 并运行。仅装 ShadowQuic 或 WARP：把末尾 `all` 换成 `quic` 或 `warp`，**只执行一次**。若校验失败，刷新本页后重试，不要跳过校验。更多说明见 [下载排错](OFFLINE-DOWNLOAD.md)。
 
-装完拿参数：
+看到 `[OK] all 安装和服务检查完成` 后，在 VPS 的交互终端执行：
 
 ```sh
-switch-quic credentials    # 仅在可信本机终端显示，勿截图外传
+warpctl health
 switch-quic health
+switch-quic credentials
 ```
+
+`quic` 只用后两条；`warp` 只用第一条。凭据不要截图分享。旧版标准默认密码会自动更换，请同步客户端；已有非默认凭据保留。服务端验活不等于公网 UDP 已放行。[下一步：客户端配置](#offline)
 
 | 参数 | 行为 |
 |---|---|
@@ -50,56 +53,21 @@ switch-quic health
 <a id="migration"></a>
 ## 从 e73d870 迁移
 
-1. 在维护窗口备份 `/opt/warp-go`、`/etc/shadowquic`、服务文件和 root crontab。以下操作会重启服务，建议保留独立管理连接。
-2. 旧版 WARP 用 cron 保活，没有独立归属标记。确认旧进程归自己管理，正常停止后，在下次定时任务前执行 `sh /root/install-warp-alpine.sh migrate-warp`。脚本核对原版程序和三个脚本的 SHA-256、唯一 cron 条目、注册文件及端口状态。只移除原版保活行，其他任务保留。未通过时请人工核实，不要盲目补标记。旧版备份在 `/var/lib/warp-alpine/legacy-*`。
-3. 只有 ShadowQUIC 时直接用 `quic`；两个模块都需要时在 WARP 迁移后执行 `all`。已有目录必须有 `.managed-by-warp-go`，已有 OpenRC 文件也须能识别。**不要覆盖其他项目的服务。**
-4. 已有 YAML 不会自动套新档位。缺失模板从当前或剩余模板继承入站、用户等，按标准出站重建；自定义 Lua/复杂拓扑需人工处理。缺 `last-mode` 时优先使用仍存在的模板。检查旧版默认密码，运行 `switch-quic passwd` 统一更新。多用户或启用 user-store 的配置请人工管理。
+- 没有旧版 cron 保活且端口空闲，或已由本项目 OpenRC 管理：直接使用[上面的同一条命令](#install)。
+- 若提示旧版 cron 保活：先独立备份配置、程序与 root 的 crontab。在维护窗口确认并正常停止自己的旧进程，再运行 `sh /root/install-warp-alpine.sh migrate-warp`。仅支持 e73d870 的四个原文件、唯一原版保活行及有效注册。需要完整套件时再执行 `sh /root/install-warp-alpine.sh all`。不要手动补标记或终止不明进程。
+- 原有模板保留自定义值；缺失模板从现有配置继承入站。多用户、外部用户库或复杂路由请先人工核对。旧版 `user1/changeme` 单用户模板会改用随机凭据。
 
 <a id="exit6"></a>
-## 🚧 关于「缺少归属标记」
+## 安装中断时怎么处理
 
-安装器会先尝试**自动接管**。只有能证明属于本项目的文件才会被接管：
-
-- 二进制 sha256 必须匹配脚本内置值（`warp` / `shadowquic`）
-- 包装脚本必须带 `managed: warp-alpine-v3` 标记
-- 配置目录里不能有未知文件
-
-满足条件就自动备份到 `/var/lib/warp-alpine/adopt-<服务>-<时间戳>`，然后继续安装，无需你手动做任何事。
-
-### 什么情况会真的被拒绝
-
-```
-错误: /usr/local/bin/warp 摘要不匹配（非本项目或版本不同），拒绝接管；请手动备份后移走
-```
-
-说明那个文件既不是本项目版本，也不是手动下的同版本二进制。这时才需要手动处理：
-
-```sh
-B=/root/bak-manual-$(date +%s); mkdir -p $B
-mv /usr/local/bin/warp $B/
-sh /root/install-warp-alpine.sh warp
-```
-
-| 报错 | 含义 |
+| 提示 | 处理 |
 |---|---|
-| `摘要不匹配` | 文件不是本项目版本，移走或重新下载 |
-| `含未知文件 xxx` | 配置目录里有别的东西，先确认再清理 |
-| `不属于本项目，拒绝接管` | 包装脚本/服务文件是别人的 |
-| `拒绝符号链接` | 目标路径是软链，改成真实文件 |
+| 未知 SHA-256、归属不明或链接（6） | 保留原文件，核实来源。不要先删除文件、手动补标记或跳过校验。 |
+| 端口已占用（4） | 核实 TCP 1080 或配置中的 UDP 端口由谁管理；只正常停止确认属于自己的旧进程。 |
+| 摘要或版本校验失败（5） | 核对下载源与版本；不要直接覆盖正在运行的程序。 |
+| 配置无效（3） | 核对 YAML、last-mode、注册文件和旧账户设置。 |
 
-### 原版 cron WARP 仍走迁移
-
-```sh
-sh /root/install-warp-alpine.sh migrate-warp
-```
-
-它校验四个旧文件 sha256、唯一 cron 条目、1080 端口已停。任一不满足会拒绝，需人工核实。
-
-### 提醒
-
-- 不要把二进制手动 `install` 到 `/usr/local/bin`，安装器自己会放。
-- `all` 里 WARP 成功后 ShadowQuic 失败不会回滚 WARP，两者独立。
-- 停服务用 `rc-service <名字> stop`，不要 `pkill -9` + `rm -rf`。
+安装只检查所选模块。官方 x86_64 musl 0.4.12 可按完整摘要识别并升级到默认 0.4.15；其他版本见[版本与回滚](#rollback)。无标记时识别原版脚本、标准配置及其常见备份后缀，接管前按原目录备份到 `/var/lib/warp-alpine/adopt-*`。`all` 会先准备两个模块，再按服务独立提交；不是整机回滚。
 
 <a id="manage"></a>
 ## 🧰 管理命令
@@ -131,20 +99,9 @@ warpctl health                        # 另有 status / start / stop / restart /
 <a id="offline"></a>
 ## 🚀 装完怎么用
 
-### 第 1 步：装
+已执行 `all` 或 `quic` 就不必重装。运行 `switch-quic credentials` 获取用户名和密码，不要把显示用的引号填进客户端。
 
-```sh
-wget -qO /root/install-warp-alpine.sh https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh   && sh /root/install-warp-alpine.sh quic
-```
-
-### 第 2 步：拿参数
-
-```sh
-switch-quic credentials
-switch-quic status
-```
-
-服务端固定参数：
+以下是全新安装的默认值；升级以实际配置为准：服务端固定参数：
 
 | 项 | 值 |
 |---|---|
@@ -154,13 +111,9 @@ switch-quic status
 | SNI / server-name | `www.bing.com` |
 | alpn | `h3` |
 
-放行 UDP 1443：
+独立公网 IP：确认服务商安全组和主机防火墙允许入站 UDP 1443。NAT VPS：在服务商面板把**外部 UDP 端口映射到内部 UDP 1443**，客户端地址要填公网 IP 和外部端口。只映射 TCP 无效。
 
-```sh
-iptables -A INPUT -p udp --dport 1443 -j ACCEPT    # 云厂商安全组也要放
-```
-
-### 第 3 步：客户端
+### 在另一台设备上配置客户端
 
 从 [shadowquic releases](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) 下对应架构的二进制，写 `client.yaml`：
 
@@ -188,6 +141,11 @@ log-level: info
 
 ```sh
 shadowquic -c client.yaml
+```
+
+保持客户端运行，在客户端设备的另一个终端验证：
+
+```sh
 curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io/ip   # 能回 IP 就是通了
 ```
 
@@ -201,18 +159,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io/ip   # 能回 IP 就是�
 | 握手失败 | `server-name` 是否 `www.bing.com`，`alpn` 是否 `h3` |
 | 认证失败 | 用户名密码是否原样拷 |
 | 通了没流量 | `switch-quic status` 看模式 |
-| 想全流量走 WARP | `switch-quic socks` 后 `switch-quic health` |
-
-### 管理命令
-
-```sh
-switch-quic status|health|log|restart|stop|start
-switch-quic credentials|passwd
-switch-quic direct|socks|hybrid
-switch-quic profile small|balanced|fast
-quic-manager              # 交互菜单
-warpctl status|health|ip|restart|log
-```
+| TCP 想走 WARP | 先检查 `warpctl health`，再按[模式表](#manage)选择；不要据此假设 UDP 也走 WARP。 |
 
 <a id="profiles"></a>
 ## 传输档位
@@ -230,7 +177,7 @@ warpctl status|health|ip|restart|log
 <a id="rollback"></a>
 ## 版本与回滚
 
-- 默认固定 [ShadowQUIC 0.4.15](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) x86_64 musl 和 [warp v1](https://github.com/zhangweixy666/warp-/releases/tag/v1)，对照脚本内置 SHA-256。其他不低于 0.4.15 的 0.4.x 必须同时指定 `SHADOWQUIC_VERSION` 与可信的 `SHADOWQUIC_SHA256`。`SHADOWQUIC_FORCE=1` 强制重新下载。已有定制版本请先核对，默认版本可能更低。
+- 默认固定 [ShadowQUIC 0.4.15](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) x86_64 musl 和 [warp v1](https://github.com/zhangweixy666/warp-/releases/tag/v1)，对照脚本内置 SHA-256。其他不低于 0.4.15 的 0.4.x 必须同时指定 `SHADOWQUIC_VERSION` 与可信的 `SHADOWQUIC_SHA256`。`SHADOWQUIC_FORCE=1` 强制重新下载。重装定制版本要再次指定目标版本和 SHA-256；未知摘要不会被自动降级。
 - 配置或升级按服务独立提交。备份目录 `/var/lib/warp-alpine/{config,upgrade}/`，每类每服务成功后保留最近 3 组。`index.json` 映射原路径到备份编号，null 表示此前不存在。备份含敏感信息，仅限 root。
 - 启动失败时尝试恢复改动文件、模式和旧运行状态；回滚失败按提示检查备份。**不是整机事务**：`all` 中 WARP 成功后，ShadowQUIC 失败不会撤回 WARP；系统包、外部注册和可选 sing-box 不在回滚范围内。
 - 启动检查验证服务、对应进程和端口；健康命令不代表真实客户端握手或所有站点可达。修改前保留独立备份。退出码 2 参数、3 部分配置检查、4 服务、5 摘要或版本、6 归属，其余错误非零。
@@ -248,6 +195,8 @@ SQ_TEST_BIN=/path/to/shadowquic python3 tests/test.py
 [Actions 工作流](.github/workflows/alpine.yml) 在 Alpine 容器运行，含回环端口、模拟 SOCKS 出口和 UDP 回显。没有指定内核时跳过两项内核测试。模拟回滚不替代 OpenRC 真机验收：请在一次性 VPS 上验证全新安装、重启自启、模式往返、停服、异常恢复、日志轮转及真实出口。历史 0.4.10 的 122 MB VPS 结果见 [旧记录](https://github.com/zhangweixy666/warp-/blob/e73d870/README.md)，不是本版性能数据。
 
 ### sing-box（可选模块）
+
+`all` 仅生成管理命令，遇到不同内容的同名命令会保留并提示，使用前先核实来源。
 
 安装程序与管理器（**不自动创建节点**）：
 
@@ -293,6 +242,8 @@ singbox-restore     # 从备份恢复
 ---
 
 ## 📜 更新记录
+
+- 下载入口统一，分模块只读预检、旧版摘要识别、无标记接管备份和重复安装测试。
 
 - 第三轮：安装校验、模式回滚、OpenRC、hybrid、传输档位、健康检查与回归测试。
 - [二轮及更早记录](https://github.com/zhangweixy666/warp-/blob/e73d870/README.md)。
