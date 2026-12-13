@@ -391,18 +391,31 @@ def adopt(s, root, svc, plus):
         else:
             known_files = {"reg.json", "warp.log", MARK}
         for item in root.iterdir():
-            require(
-                item.name in known_files or item.name.startswith(("bak", ".")),
-                f"{root} 含未知文件 {item.name}，不属于本项目，拒绝接管",
-                6,
+            # 放行：已知配置、隐藏文件、以及本项目自己产生的备份后缀
+            ok = (
+                item.name in known_files
+                or item.name.startswith(("bak", "."))
+                or item.name.endswith((".save", ".bak", ".old"))
+                or ".save" in item.name
+                or ".bak" in item.name
             )
+            require(ok, f"{root} 含未知文件 {item.name}，不属于本项目，拒绝接管", 6)
     for path, sha in known.items():
         if path.exists():
-            require(
-                digest(path) == sha,
-                f"{path} 摘要不匹配（非本项目或版本不同），拒绝接管；请手动备份后移走",
-                6,
+            if digest(path) == sha:
+                continue
+            ver = ""
+            try:
+                ver = out(str(path), "-V").strip()
+            except Exception:
+                pass
+            want = os.getenv("SHADOWQUIC_VERSION", "0.4.15") if path.name == SQ else "warp v1"
+            msg = (
+                str(path) + " 已存在但不是本项目版本（" + (ver or "无法识别") + "，期望 " + want + "）\n"
+                "  → 升级安装：mv " + str(path) + " " + str(path) + ".old-$(date +%s) 后重跑本脚本\n"
+                "  → 或指定版本：SHADOWQUIC_VERSION=... SHADOWQUIC_SHA256=... sh 本脚本 quic"
             )
+            require(False, msg, 6)
     for name in (["shadowquic-daemon.sh", "quic-manager", "switch-quic"] if s == SQ
                  else ["warpctl", "warp-manager", "warp-keepalive.sh"]):
         path = B / name
