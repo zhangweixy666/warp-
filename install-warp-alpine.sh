@@ -357,6 +357,60 @@ def check_proxy():
         require(False, "WARP SOCKS 请求失败", 4)
 
 
+def adopt(s, root, svc, plus):
+    """接管手动安装/旧版残留。只认能证明属于本项目的文件，其余一律拒绝。"""
+    known = {B / SQ: SQ_SHA, B / "warp": WARP_SHA}
+    if svc.exists():
+        txt = svc.read_text(errors="ignore")
+        require(
+            MANAGED in txt or 'command="/usr/local/bin/shadowquic-daemon.sh"' in txt,
+            f"服务文件 {svc} 不属于本项目，拒绝接管",
+            6,
+        )
+    if root.exists():
+        require(root.is_dir(), f"{root} 不是目录", 6)
+        if s == SQ:
+            known_files = {conf(m).name for m in MODES} | {"last-mode"}
+        else:
+            known_files = {"reg.json", "warp.log", MARK}
+        for item in root.iterdir():
+            require(
+                item.name in known_files or item.name.startswith(("bak", ".")),
+                f"{root} 含未知文件 {item.name}，不属于本项目，拒绝接管",
+                6,
+            )
+    for path, sha in known.items():
+        if path.exists():
+            require(
+                digest(path) == sha,
+                f"{path} 摘要不匹配（非本项目或版本不同），拒绝接管；请手动备份后移走",
+                6,
+            )
+    for name in (["shadowquic-daemon.sh", "quic-manager", "switch-quic"] if s == SQ
+                 else ["warpctl", "warp-manager", "warp-keepalive.sh"]):
+        path = B / name
+        if path.exists():
+            require(
+                MANAGED in path.read_text(errors="ignore"),
+                f"{path} 不属于本项目，拒绝接管",
+                6,
+            )
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    saved = D / ("adopt-" + s + "-" + stamp)
+    saved.mkdir(parents=True, mode=0o700, exist_ok=True)
+    names = (["shadowquic-daemon.sh", "quic-manager", "switch-quic"] if s == SQ
+             else ["warpctl", "warp-manager", "warp-keepalive.sh"])
+    for path in [root, svc] + list(plus) + [B / n for n in names]:
+        if path.is_file():
+            shutil.copy2(path, saved / path.name)
+    if root.exists() and any(root.iterdir()):
+        shutil.copytree(root, saved / root.name, dirs_exist_ok=True)
+    if not root.exists():
+        root.mkdir(parents=True, mode=0o700)
+    atomic(root / MARK, MANAGED + "\n")
+    print(f"[i] 已接管手动安装残留（{s}），原文件备份于 {saved}", file=sys.stderr)
+
+
 def guard(s, install=False):
     root = Q if s == SQ else W
     svc = I / s
@@ -379,11 +433,13 @@ def guard(s, install=False):
     for path in plus:
         require(not path.is_symlink(), "拒绝符号链接 " + str(path), 6)
     if not mark.is_file():
-        require(
-            install and not root.exists() and not any(p.exists() for p in [svc, *plus]),
-            f"{s} 缺少归属标记，拒绝修改；参见 README 的迁移说明",
-            6,
-        )
+        if not install:
+            require(False, f"{s} 缺少归属标记，拒绝修改；参见 README 的迁移说明", 6)
+        # 全新安装：目标路径必须干净
+        if not root.exists() and not any(p.exists() for p in [svc, *plus]):
+            return
+        # 自动接管：只认本项目已知摘要/标记的残留，其余仍然拒绝
+        adopt(s, root, svc, plus)
     if svc.exists():
         require(MANAGED in svc.read_text() or legacy, "服务文件不属于本项目", 6)
     if s == SQ:
