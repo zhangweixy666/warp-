@@ -1,0 +1,22 @@
+name: Alpine regression
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Alpine x86_64 / ShadowQUIC 0.4.15
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.23 sh -ec '
+            apk add --no-cache python3 py3-yaml curl ca-certificates iproute2 procps logrotate nano bash jq dialog openrc
+            sh -n install-warp-alpine.sh
+            curl -fsSL --max-time 90 https://github.com/spongebob888/shadowquic/releases/download/v0.4.15/shadowquic-x86_64-linux-musl -o /tmp/sq
+            echo "394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630  /tmp/sq" | sha256sum -c -
+            chmod +x /tmp/sq
+            SQ_TEST_BIN=/tmp/sq python3 tests/test.py
+          '
