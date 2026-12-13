@@ -13,7 +13,7 @@
 [![ShadowQuic](https://img.shields.io/badge/QUIC-ShadowQuic-8a2be2?style=for-the-badge)](https://github.com/spongebob888/shadowquic)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
-[安装](#install) · [迁移](#migration) · [管理](#manage) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [wget 下载](#offline)
+[安装](#install) · [迁移](#migration) · [管理](#manage) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [完整上手](#offline)
 
 </div>
 
@@ -75,56 +75,124 @@ warpctl health                        # 另有 status / start / stop / restart /
 配置位于 `/etc/shadowquic/server-{direct,socks,hybrid}.yaml`，`last-mode` 选择当前模式。统一修改会重新序列化 YAML，注释可能丢失；切换、编辑、改密、改档和改日志都会启动或重启服务。模板初建权限 600。新装默认 warn，日志在 `/var/log/shadowquic-<模式>.log` 与 `/opt/warp-go/warp.log`。logrotate 在检查时超过 5 MiB 才轮转，压缩保留 3 份，并非硬性容量上限；确认 crond 和 periodic 调度有效。
 
 <a id="offline"></a>
-## 📥 wget 下载命令
+## 🚀 完整上手（从下载到能上网）
 
-安装器内部用 `curl`，但环境里只要 `wget` 也能把三个资产拉下来。下面是直接可粘的 wget 命令，地址与安装器完全一致；拉完必须比对 `WARP_SHA` / `SQ_SHA`，不符不要用。
+一次跑通只需 3 步：**拷脚本 → 跑安装 → 拿参数填客户端**。下面按新手顺序排，每步都能直接粘。
+
+### 第 1 步：把安装器拷到 VPS
+
+有 SSH 就直接下，没 curl 用 wget（Alpine 自带 wget 要先 `apk add wget` 也可以）：
 
 ```sh
-mkdir -p /root/pkg && cd /root/pkg
-
-# WARP 内核（v1 资产名就叫 warp，无后缀）
-wget -c -O warp \
-  https://github.com/zhangweixy666/warp-/releases/download/v1/warp
-
-# ShadowQuic 0.4.15 x86_64 musl
-wget -c -O shadowquic-x86_64-linux-musl \
-  https://github.com/spongebob888/shadowquic/releases/download/v0.4.15/shadowquic-x86_64-linux-musl
-
-# sing-box 管理器脚本（可选模块用）
-wget -c -O singbox-manager.sh \
-  https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/singbox-manager.sh
-
-# 校验收尾
-sha256sum warp shadowquic-x86_64-linux-musl singbox-manager.sh
-grep -E '^(WARP_SHA|SQ_SHA)' /root/install-warp-alpine.sh
+cd /root
+wget -O install-warp-alpine.sh \
+  https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh
+chmod +x install-warp-alpine.sh
+sh -n install-warp-alpine.sh    # 语法自检，无输出即正常
 ```
 
-| 资产 | 应得 SHA-256 |
+没有 SSH、只在网页后台上操作？把仓库里 `install-warp-alpine.sh` 的内容全选复制，粘到 VPS 的 `nano /root/install-warp-alpine.sh` 里保存即可，效果一样。
+
+### 第 2 步：执行安装
+
+```sh
+cd /root && sh install-warp-alpine.sh all
+```
+
+- `all` = 先装 WARP 再装 ShadowQuic（推荐）
+- `quic` = 只装 ShadowQuic
+- `warp` = 只装 WARP
+
+前置条件：Alpine Linux **x86_64** + root + 能连 APK 源 + 能连 GitHub。脚本会自己 `apk add` 依赖、生成配置、注册 OpenRC 服务、设开机自启。全程无交互，跑完看最后几行。
+
+### 第 3 步：拿服务端参数
+
+```sh
+switch-quic credentials     # 输出 用户名 和 密码（随机生成）
+switch-quic status          # 确认 1443/UDP 监听中
+warpctl ip                  # 若装了 WARP，看出口 IP
+```
+
+拿到的参数固定为：
+
+| 项 | 值 |
 |---|---|
-| `warp` | `32f8c988a0ea72913dd1c4222adfe3b2c9dbed93d0aa0243a5d9ec957aeae3a0` |
-| `shadowquic-x86_64-linux-musl` | `394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630` |
+| 地址 | `<你的VPS公网IP>:1443` |
+| 传输 | UDP（QUIC，不是 TCP） |
+| 用户名/密码 | `switch-quic credentials` 输出 |
+| SNI / server-name | `www.bing.com` |
+| alpn | `h3` |
 
-若 GitHub 直连超时，改用代理或中转（`wget` 支持环境变量）：
-
-```sh
-# HTTP 代理
-wget -c -e use_proxy=yes -e https_proxy=http://<代理IP>:<端口> -O warp <地址>
-
-# 已经在中转机下载好，在 VPS 上从内网 HTTP 服务拉
-python3 -m http.server 8899        # 中转机，在包所在目录执行
-wget -c -P /root/pkg http://<中转机IP>:8899/warp
-```
-
-下载完毕放到安装器认的路径并给执行位（也可跳过这部，直接 `sh install-warp-alpine.sh` 让它自己下）：
+防火墙记得放 **UDP 1443**：
 
 ```sh
-install -m 0755 warp shadowquic-x86_64-linux-musl /usr/local/bin/
-mv /usr/local/bin/shadowquic-x86_64-linux-musl /usr/local/bin/shadowquic
-install -m 0755 singbox-manager.sh /usr/local/bin/singbox-manager.sh
-/usr/local/bin/shadowquic -V      # 必须回 0.4.15
+# Alpine 本机没 ufw 时，云厂商安全组里放行 UDP 1443 即可
+iptables -A INPUT -p udp --dport 1443 -j ACCEPT
 ```
 
-细节与排错见 **[OFFLINE-DOWNLOAD.md](OFFLINE-DOWNLOAD.md)**。
+### 第 4 步：客户端怎么填
+
+电脑端（Linux/macOS/Windows）：从 [shadowquic releases](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) 下对应架构包，写 `client.yaml`：
+
+```yaml
+inbounds:
+- tag: socks-in
+  type: socks
+  bind-addr: "127.0.0.1:1080"
+outbounds:
+- tag: proxy
+  type: shadowquic
+  addr: "<VPS公网IP>:1443"
+  username: "<switch-quic credentials 的用户名>"
+  password: "<switch-quic credentials 的密码>"
+  server-name: "www.bing.com"     # 必须和服务端 jls-upstream 一致
+  alpn: ["h3"]
+  initial-mtu: 1300
+  congestion-control: bbr
+  zero-rtt: true
+  over-stream: false
+router:
+  default-outbound: proxy
+log-level: info
+```
+
+```sh
+shadowquic -c client.yaml
+# 验证：另开一个终端
+curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io/ip
+```
+
+安卓手机：下有 `aarch64-android` 或 `armv7-android` 资产，把同样的 YAML 推送到手机（`adb push client.yaml /sdcard/`），`shadowquic -c /sdcard/client.yaml` 跑起来，手机代理设 `127.0.0.1:1080`。
+
+### 第 5 步：装完必做的两项验收
+
+```sh
+switch-quic health      # RSS、CPU、磁盘、版本、模板检查
+switch-quic log         # 有报错就看这里
+```
+
+客户端侧 `curl --socks5-hostname` 能回 IP，就说明链路通了。回不来按下面顺：
+
+| 现象 | 先查这个 |
+|---|---|
+| 客户端连不上 | UDP 1443 是否放行（云安全组+系统防火墙都要） |
+| 握手失败 | `server-name` 是否 `www.bing.com`，`alpn` 是否 `h3` |
+| 认证失败 | 用户名密码是否 `switch-quic credentials` 原样拷的 |
+| 通了但没流量 | `switch-quic status` 看模式，`direct` 才是 VPS 直出 |
+| 想全流量走 WARP | `switch-quic socks`，再 `switch-quic health` 验出口 |
+
+### 常用管理命令
+
+```sh
+switch-quic status|health|log|restart|stop|start
+switch-quic credentials|passwd
+switch-quic direct|socks|hybrid
+switch-quic profile small|balanced|fast
+quic-manager              # 交互菜单
+warpctl status|health|ip|restart|log
+```
+
+下载遇阻、GitHub 直连不通的补充手段见 **[OFFLINE-DOWNLOAD.md](OFFLINE-DOWNLOAD.md)**（wget 断点续传、代理、中转机）。
 
 <a id="profiles"></a>
 ## 传输档位
