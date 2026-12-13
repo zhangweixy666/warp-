@@ -358,15 +358,20 @@ def check_proxy():
 
 
 def owns(txt, s):
-    """判断一段脚本是否指向本项目的管理器（含旧版写法）。"""
+    """判断一段脚本是否属于本项目（含 e73d870 旧版写法）。"""
     if MANAGED in txt:
         return True
-    markers = (
-        ["warp-alpine-shadowquic.py", "shadowquic-daemon.sh", "switch-quic", "quic-manager"]
-        if s == SQ
-        else ["warp-alpine-warp-go.py", "warp-keepalive.sh", "warpctl", "warp-manager"]
-    )
-    return any(m in txt for m in markers) and "/usr/local/bin" in txt
+    if s == SQ:
+        # 新版管理器 / 旧版 daemon 均引用 shadowquic 二进制或本项目路径
+        return (
+            ("/usr/local/bin/shadowquic" in txt or "/etc/shadowquic" in txt)
+            and ("switch-quic" in txt or "quic-manager" in txt or "shadowquic-daemon.sh" in txt
+                 or "-c /etc/shadowquic" in txt)
+        )
+    # WARP：新版引用 warp-alpine-warp-go.py；旧版引用 /opt/warp-go、warp -ip、ShadowQuic 面板
+    marks = ("warp-alpine-warp-go.py", "warp-keepalive.sh", "-ip", "warpctl",
+             "warp-manager", "/opt/warp-go", "/etc/shadowquic")
+    return any(m in txt for m in marks) and ("warp" in txt or "shadowquic" in txt)
 
 
 def adopt(s, root, svc, plus):
