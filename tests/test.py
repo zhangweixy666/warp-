@@ -1,4 +1,5 @@
 import importlib.util, os, socket, subprocess, tempfile, time, unittest
+import hashlib, json, sys
 from unittest.mock import patch
 from pathlib import Path
 import yaml
@@ -451,6 +452,143 @@ class Test(unittest.TestCase):
             r.assert_not_called()
         self.assertFalse((a.W / a.MARK).exists())
 
+    def test_build(self):
+        subprocess.run([sys.executable, script.parent / 'build.py', '--check'], check=True)
+
+    def fixture(self):
+        a = self.a
+        a.SQ_SHA = a.WARP_SHA = hashlib.sha256(b'fixture').hexdigest()
+        def run(*args, **kw):
+            if '-reg' in args:
+                (kw['cwd'] / 'reg.json').write_text('{"id":"new"}')
+        def out(*args):
+            return 'shadowquic 0.4.15' if '-V' in args else ''
+        for obj in [patch.dict(os.environ, WARP_FORCE_KEEP_REG='0'), patch.object(a.os, 'geteuid', return_value=0),
+                    patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', return_value=True),
+                    patch.object(a, 'check_proxy'), patch.object(a, 'out', side_effect=out),
+                    patch.object(a, 'run', side_effect=run),
+                    patch.object(a, 'fetch', side_effect=lambda u,p,h: p.write_bytes(b'fixture'))]:
+            obj.start()
+            self.addCleanup(obj.stop)
+        (a.W / a.MARK).touch()
+        (a.W / 'reg.json').write_text('{"id":"old"}')
+        self.put(a.configs())
+        (a.Q / 'last-mode').write_text('hybrid\n')
+        for s in (a.WG, a.SQ):
+            self.put(a.service(s))
+
+    def tree(self, root):
+        return {p: (p.read_bytes(), p.stat().st_ino) for p in root.rglob('*') if p.is_file()}
+
+    def test_force_warp_only(self):
+        self.fixture()
+        a = self.a
+        old = self.tree(a.Q)
+        a.main('force-warp')
+        self.assertEqual(old, self.tree(a.Q))
+        self.assertEqual(json.loads((a.W / 'reg.json').read_text())['id'], 'new')
+        self.assertTrue((a.B / 'warp').is_file())
+        self.assertNotIn(a.SQ, [call.args[0] for call in a.rc.call_args_list])
+
+    def test_force_quic_only_twice(self):
+        self.fixture()
+        a = self.a
+        (a.Q / 'notes').write_text('keep')
+        old = self.tree(a.W)
+        for _ in range(2):
+            a.main('force-quic')
+            self.assertEqual(old, self.tree(a.W))
+            self.assertEqual(a.mode(), 'direct')
+            self.assertEqual((a.Q / 'notes').read_text(), 'keep')
+            users = [a.inbound(a.load(a.conf(m)))['users'] for m in a.MODES]
+            self.assertEqual(users, [users[0]] * 3)
+        self.assertNotIn(a.WG, [call.args[0] for call in a.rc.call_args_list])
+        self.assertEqual(a.fetch.call_count, 2)
+
+    def test_force_keep_registration(self):
+        self.fixture()
+        a = self.a
+        old = (a.W / 'reg.json').read_bytes()
+        os.environ['WARP_FORCE_KEEP_REG'] = '1'
+        a.main('force')
+        self.assertEqual((a.W / 'reg.json').read_bytes(), old)
+        self.assertFalse(any('-reg' in call.args for call in a.run.call_args_list))
+
+    def test_force_download_and_digest_failure(self):
+        self.fixture()
+        a = self.a
+        old = self.tree(a.Q), self.tree(a.W)
+        for error in (subprocess.CalledProcessError(1, 'curl'), SystemExit(5)):
+            a.fetch.side_effect = error
+            with self.assertRaises(SystemExit) as stopped:
+                a.main('force')
+            self.assertEqual(stopped.exception.code, 5)
+            self.assertEqual(old, (self.tree(a.Q), self.tree(a.W)))
+            self.assertNotIn('stop', [call.args[1] for call in a.rc.call_args_list])
+
+    def test_force_second_backup_failure(self):
+        self.fixture()
+        a = self.a
+        old = self.tree(a.W), self.tree(a.Q)
+        with patch.object(a, 'snapshot', side_effect=[('snapshot', {}), OSError('full')]):
+            with self.assertRaises(SystemExit) as stopped:
+                a.main('force')
+        self.assertEqual(stopped.exception.code, 8)
+        self.assertNotIn('stop', [c.args[1] for c in a.rc.call_args_list])
+        self.assertEqual(old, (self.tree(a.W), self.tree(a.Q)))
+
+    def test_force_failed_start(self):
+        self.fixture()
+        a = self.a
+        old = {p: p.read_bytes() for p in a.Q.iterdir()}
+        a.ready.side_effect = [False, True]
+        with self.assertRaises(SystemExit):
+            a.main('force-quic')
+        self.assertEqual(old, {p: p.read_bytes() for p in a.Q.iterdir()})
+        self.assertEqual(a.ready.call_args.args, (a.SQ, 'hybrid'))
+        self.assertFalse((a.B / a.SQ).exists())
+
+    def test_force_busy(self):
+        self.fixture()
+        a = self.a
+        with (a.D / 'lock').open('a') as lock:
+            a.fcntl.flock(lock, a.fcntl.LOCK_EX)
+            with self.assertRaises(SystemExit) as stopped:
+                a.main('force')
+        self.assertEqual(stopped.exception.code, 7)
+        a.fetch.assert_not_called()
+        a.rc.assert_not_called()
+
+    def test_force_port_conflict(self):
+        self.fixture()
+        a = self.a
+        a.rc.return_value = False
+        a.out.side_effect = None
+        a.out.return_value = 'busy'
+        with patch.dict(os.environ, WARP_FORCE_PORT='1'), patch.object(a.os, 'kill') as kill:
+            with self.assertRaises(SystemExit) as stopped:
+                a.main('force-quic')
+            self.assertEqual(stopped.exception.code, 4)
+            kill.assert_not_called()
+        a.fetch.assert_not_called()
+
+    def test_force_no_disk(self):
+        self.fixture()
+        a = self.a
+        with patch.object(a.shutil, 'disk_usage') as usage:
+            usage.return_value.free = 0
+            with self.assertRaises(SystemExit) as stopped:
+                a.main('force')
+        self.assertEqual(stopped.exception.code, 8)
+        self.assertNotIn('stop', [c.args[1] for c in a.rc.call_args_list])
+
+    def test_env_cannot_trigger_reset(self):
+        self.fixture()
+        a = self.a
+        with patch.dict(os.environ, WARP_FORCE='1'):
+            a.main('quic')
+        self.assertEqual(a.mode(), 'hybrid')
+
     def test_entrypoints(self):
         a = self.a
         a.W.rmdir()
@@ -462,6 +600,67 @@ class Test(unittest.TestCase):
             manage.assert_not_called()
             a.main("warpctl", "status")
             manage.assert_called_with(a.WG, ("status",))
+
+
+class TestSingbox(unittest.TestCase):
+    def setUp(self):
+        import types
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.sb = sb = types.ModuleType('helper')
+        exec(script.read_text().split("<<'SB_PY'\n")[1].split('\nSB_PY\n')[0], sb.__dict__)
+        sb.ROOT = self.root
+        self.config = self.root / 'config.json'
+        self.params = self.root / 'params.env'
+        self.config.write_text('{"route":{"final":"previous"}}')
+        self.params.write_text('sample')
+        for obj in [patch.object(sb, 'activate'), patch.object(sb, 'rc', return_value=True),
+                    patch.object(sb.subprocess, 'run')]:
+            obj.start()
+            self.addCleanup(obj.stop)
+
+    def test_pair_restore(self):
+        self.sb.apply('backup')
+        self.sb.apply('on')
+        self.params.write_text('modified')
+        self.sb.apply('restore')
+        self.assertEqual(self.params.read_text(), 'sample')
+        self.assertEqual(json.loads(self.config.read_text())['route']['final'], 'previous')
+        self.assertFalse((self.root / '.warp-route.json').exists())
+
+    def test_restore_rejects_invalid_backup(self):
+        self.sb.apply('backup')
+        next(self.root.glob('backups/manual-*/params.env')).write_text('bad')
+        with self.assertRaises(ValueError):
+            self.sb.apply('restore')
+        self.sb.activate.assert_not_called()
+        self.assertEqual(self.params.read_text(), 'sample')
+
+    def test_restart_failure(self):
+        self.sb.apply('backup')
+        self.params.write_text('later')
+        self.config.write_text('{}')
+        self.sb.activate.side_effect = [RuntimeError(), None]
+        with self.assertRaises(RuntimeError):
+            self.sb.apply('restore')
+        self.assertEqual(self.config.read_text(), '{}')
+        self.assertEqual(self.params.read_text(), 'later')
+        self.assertEqual(self.sb.activate.call_count, 2)
+
+    def test_switch_roundtrip(self):
+        for cfg in ({}, {'route': {'final': 'custom'}}, {'route': {'rules': []}}):
+            self.config.write_text(json.dumps(cfg))
+            for cmd in ('on', 'on', 'off', 'off'):
+                self.sb.apply(cmd)
+            self.assertEqual(json.loads(self.config.read_text()), cfg)
+
+    def test_preserve_existing(self):
+        self.config.write_text('{"outbounds":[{"tag":"warp"}]}')
+        for cmd in ('on', 'off'):
+            with self.assertRaises(ValueError):
+                self.sb.apply(cmd)
+        self.sb.activate.assert_not_called()
 
 
 if __name__ == "__main__":

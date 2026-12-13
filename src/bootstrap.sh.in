@@ -1,0 +1,286 @@
+#!/bin/sh
+set -eu
+# 注意：不使用 pipefail。Alpine ash/busybox 支持 pipefail，
+# 它会让命令替换中的管道失败直接触发 set -e 退出，
+# 导致版本兜底、下载失败提示等容错分支永远执行不到。
+
+# ==========================================
+# warp-go + shadowquic 一键部署
+# 仅支持 Alpine Linux x86_64
+#
+# 模式：
+#   all            正常安装 / 升级（带归属检查）
+#   force | force-warp | force-quic: reset selected managed files transactionally
+# ==========================================
+
+if [ ! -f /etc/alpine-release ]; then
+    echo "[错误] 仅支持 Alpine Linux"; exit 1
+fi
+
+ARCH=$(uname -m)
+if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
+    echo "[错误] 仅支持 x86_64 架构"; exit 1
+fi
+echo "[✓] 系统: Alpine Linux x86_64"
+
+ACTION="${1:-install}"
+case "$ACTION" in
+    install)
+        ACTION="all"
+        ;;
+    all)
+        ;;
+    warp)
+        ;;
+    quic)
+        ;;
+    sb-on)
+        [ -x /usr/local/bin/sb-on ] || { echo "[错误] sb-on 尚未安装，请先运行默认安装"; exit 1; }
+        exec /usr/local/bin/sb-on
+        ;;
+    sb-off)
+        [ -x /usr/local/bin/sb-off ] || { echo "[错误] sb-off 尚未安装，请先运行默认安装"; exit 1; }
+        exec /usr/local/bin/sb-off
+        ;;
+    sb-restart)
+        [ -x /usr/local/bin/sb-restart ] || { echo "[错误] sb-restart 尚未安装，请先运行默认安装"; exit 1; }
+        exec /usr/local/bin/sb-restart
+        ;;
+    singbox-install|singbox-manager|singbox-status|singbox-restart|singbox-warp-on|singbox-warp-off|singbox-backup|singbox-restore|singbox-remove)
+        [ -x "/usr/local/bin/$ACTION" ] || { echo "[错误] $ACTION 尚未安装，请先运行默认安装"; exit 1; }
+        exec "/usr/local/bin/$ACTION"
+        ;;
+    remove|uninstall|migrate-warp) ;;
+    force|force-warp|force-quic) ;;
+    *) echo '用法: all|warp|quic|force|force-warp|force-quic|migrate-warp|remove|singbox-install' >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo '需要 root' >&2; exit 1; }
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+if [ "$ACTION" != remove ] && [ "$ACTION" != uninstall ]; then
+    set -- python3 py3-yaml curl ca-certificates iproute2 procps logrotate nano bash jq dialog openrc
+    apk add --no-cache "$@" || { sleep 2; apk add --no-cache "$@"; }
+fi
+TMPDIR=$(mktemp -d /tmp/warp-alpine.XXXXXXXX)
+trap 'rm -rf "$TMPDIR"' EXIT
+trap 'exit 1' INT TERM HUP
+cat > "$TMPDIR/manager.py" <<'WARP_PY'
+@@manager@@
+WARP_PY
+python3 -I "$TMPDIR/manager.py" "$ACTION"
+case "$ACTION" in remove|uninstall) exit 0;; esac
+setup_sb_switches() {
+    # sing-box 开关脚本
+    cat > "$TMPDIR/optional/sb-on" << 'SBON'
+#!/bin/sh
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py on
+SBON
+
+    cat > "$TMPDIR/optional/sb-off" << 'SBOFF'
+#!/bin/sh
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py off
+SBOFF
+    cat > "$TMPDIR/optional/sb-restart" << 'SBRESTART'
+#!/bin/sh
+set -eu
+B=/usr/local/bin/sing-box
+C=/etc/sing-box/config.json
+[ -x "$B" ] || { echo "[错误] sing-box 未安装，请先运行 singbox-install"; exit 1; }
+[ -f "$C" ] || { echo "[错误] 未找到 $C"; exit 1; }
+"$B" check -c "$C"
+mkdir -p /var/log/sing-box
+rc-service sing-box restart 2>/dev/null || rc-service sing-box start
+sleep 1
+if rc-service sing-box status >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; then
+    echo "[✓] sing-box 已重启"
+else
+    echo "[✗] sing-box 启动失败，查看日志: tail -n 50 /var/log/sing-box/sing-box.log"
+    exit 1
+fi
+SBRESTART
+
+
+}
+# ---------- 可选 sing-box 1.13.14 模块 ----------
+setup_singbox_commands() {
+    cat > "$TMPDIR/optional/singbox-install" << 'SBI'
+#!/bin/sh
+set -eu
+M=/usr/local/bin/singbox-manager.sh
+# 自动同步上游仓库最新版：默认跟随 main 分支。
+# 需要钉住版本时：SINGBOX_MANAGER_REF=<commit-sha> singbox-install
+MANAGER_REF="${SINGBOX_MANAGER_REF:-main}"
+REPO=zhangweixy666/-singbox1.3.x-vless-anytls
+U=https://raw.githubusercontent.com/$REPO/$MANAGER_REF/singbox-manager.sh
+TMP="$M.tmp.$$"
+trap 'rm -f "$TMP"' EXIT INT TERM
+echo "[i] 同步 sing-box 管理器（$REPO @ $MANAGER_REF）..."
+if ! curl -fsSL --connect-timeout 5 --max-time 120 "$U" -o "$TMP" 2>/dev/null; then
+    rm -f "$TMP"
+    if [ -x "$M" ]; then
+        echo "[!] 同步失败：无法连接 $U"
+        echo "    继续使用本地已有版本：$M"
+    else
+        echo "[✗] 同步失败：无法连接 $U"
+        echo "    且本地无可用管理器，请检查网络连通性后重试"
+        exit 1
+    fi
+else
+    if [ ! -s "$TMP" ] || ! head -n 1 "$TMP" | grep -q '^#!/bin/sh$'; then
+        rm -f "$TMP"
+        if [ -x "$M" ]; then
+            echo "[!] 下载内容无效（不是 #!/bin/sh 脚本），继续使用本地已有版本"
+        else
+            echo "[✗] 下载内容无效：$U 返回的不是 sing-box 管理器脚本"
+            exit 1
+        fi
+    elif [ ! -s "$M" ] || ! cmp -s "$TMP" "$M"; then
+        mv "$TMP" "$M"
+        chmod 755 "$M"
+        echo "[✓] sing-box 管理器已更新到最新版"
+    else
+        rm -f "$TMP"
+        echo "[✓] sing-box 管理器已是最新版"
+    fi
+fi
+if [ -x /usr/local/bin/sing-box ]; then
+    echo "[✓] sing-box 已安装"
+else
+    "$M" install
+fi
+echo "[✓] sing-box 模块安装完成"
+echo "可用命令: singbox-manager singbox-status singbox-restart"
+SBI
+
+    cat > "$TMPDIR/optional/singbox-manager" << 'SBM'
+#!/bin/sh
+set -eu
+M=/usr/local/bin/singbox-manager.sh
+# 每次调用先同步上游最新版管理脚本；不会因为同步而更新已有 sing-box 二进制。
+# 同步失败时 singbox-install 会保留本地版本并继续，因此这里不阻断原命令。
+/usr/local/bin/singbox-install
+if [ ! -x "$M" ]; then
+    echo "[✗] 管理器不存在，无法执行: $M" >&2
+    exit 1
+fi
+exec "$M" "$@"
+SBM
+
+    cat > "$TMPDIR/optional/singbox-status" << 'SBS'
+#!/bin/sh
+set +e
+echo "=== sing-box 状态 ==="
+if [ -x /usr/local/bin/sing-box ]; then
+    /usr/local/bin/sing-box version 2>/dev/null | head -1
+else
+    echo "二进制未安装"
+fi
+if pgrep -f '[s]ing-box run' >/dev/null 2>&1; then echo "进程: 运行中"; else echo "进程: 未运行"; fi
+if [ -f /etc/sing-box/config.json ] && [ -x /usr/local/bin/sing-box ]; then
+    /usr/local/bin/sing-box check -c /etc/sing-box/config.json
+else
+    echo "配置不存在或二进制未安装"
+fi
+rc-service sing-box status 2>/dev/null || true
+SBS
+
+    cat > "$TMPDIR/optional/singbox-restart" << 'SBR'
+#!/bin/sh
+set -eu
+B=/usr/local/bin/sing-box
+C=/etc/sing-box/config.json
+[ -x "$B" ] || { echo "[错误] sing-box 未安装"; exit 1; }
+[ -f "$C" ] || { echo "[错误] 配置不存在"; exit 1; }
+"$B" check -c "$C"
+mkdir -p /var/log/sing-box
+rc-service sing-box restart 2>/dev/null || rc-service sing-box start
+sleep 1
+if rc-service sing-box status >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; then
+    echo "[✓] sing-box 已重启"
+else
+    echo "[✗] sing-box 启动失败，查看日志: tail -n 50 /var/log/sing-box/sing-box.log"
+    exit 1
+fi
+SBR
+
+    cat > "$TMPDIR/optional/singbox-backup" << 'SBB'
+#!/bin/sh
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py backup
+SBB
+
+    cat > "$TMPDIR/optional/singbox-restore" << 'SBRST'
+#!/bin/sh
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py restore
+SBRST
+
+    cat > "$TMPDIR/optional/singbox-warp-on" << 'SBWO'
+#!/bin/sh
+exec /usr/local/bin/sb-on
+SBWO
+
+    cat > "$TMPDIR/optional/singbox-warp-off" << 'SBWF'
+#!/bin/sh
+exec /usr/local/bin/sb-off
+SBWF
+
+    cat > "$TMPDIR/optional/singbox-remove" << 'SBRM'
+#!/bin/sh
+set -eu
+rc-service sing-box stop 2>/dev/null || true
+rc-update del sing-box default 2>/dev/null || true
+rm -f /etc/init.d/sing-box /usr/local/bin/sing-box /usr/local/bin/singbox-manager.sh
+rm -f /usr/local/bin/singbox-install /usr/local/bin/singbox-manager
+rm -f /usr/local/bin/singbox-status /usr/local/bin/singbox-restart
+rm -f /usr/local/bin/singbox-backup /usr/local/bin/singbox-restore
+rm -f /usr/local/bin/singbox-warp-on /usr/local/bin/singbox-warp-off /usr/local/bin/singbox-remove
+echo "[✓] sing-box 程序和服务已删除"
+echo "配置、证书和备份仍保留在 /etc/sing-box/"
+SBRM
+}
+
+
+if [ "$ACTION" = all ] || [ "$ACTION" = force ]; then
+    mkdir "$TMPDIR/optional"
+    setup_sb_switches
+    setup_singbox_commands
+    cat > "$TMPDIR/optional/warp-alpine-sb.py" <<'SB_PY'
+@@singbox@@
+SB_PY
+    # Publish the checked helper before any command that invokes it.
+    for src in "$TMPDIR"/optional/warp-alpine-sb.py "$TMPDIR"/optional/*; do
+        [ -f "$src" ] || continue
+        dst=/usr/local/bin/${src##*/}
+        perm=755
+        case "$dst" in */warp-alpine-sb.py) perm=700;; esac
+        if [ -L "$dst" ] || [ -e "$dst" ]; then
+            if [ -L "$dst" ] || [ ! -f "$dst" ]; then
+                echo "拒绝覆盖非常规文件: $dst" >&2
+                exit 6
+            fi
+            if cmp -s "$src" "$dst"; then
+                chmod "$perm" "$dst"
+                continue
+            fi
+            sum=$(sha256sum "$dst")
+            case "${dst##*/}:${sum%% *}" in
+                sb-on:b58c840425ccbd6fd527715adbc8b36c8893a884b47d55688e83b45c769c8395) ;;
+                sb-off:7f4a2c3015c4f04b58fe818a3dad34080e4fe21496fb8c8fbb7d2b8bf07b4580) ;;
+                singbox-backup:a4231d986b64b94ff7b404af93f463dad38231aaafbc7cbf5265b1e80e34dbac) ;;
+                singbox-restore:6efcaca739718490ec93dcad21a6cbf4992da43dd384eed02f7c584b819d290a) ;;
+                warp-alpine-sb.py:*) head -1 "$dst" | grep -qx '# managed: warp-alpine-v3' || exit 6 ;;
+                *) echo "[!] 保留已有可选命令，未覆盖：$dst" >&2; continue ;;
+            esac
+            saved=$(mktemp "$dst.before.XXXXXXXX")
+            cp -p "$dst" "$saved"
+            cmp -s "$dst" "$saved" || exit 8
+        fi
+        if [ "$perm" = 755 ]; then sh -n "$src"; else python3 -I -m py_compile "$src"; fi
+        chmod "$perm" "$src"
+        mv "$src" "$dst"
+    done
+fi
+echo "[OK] $ACTION 安装和服务检查完成"

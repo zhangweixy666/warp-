@@ -13,7 +13,7 @@
 [![ShadowQuic](https://img.shields.io/badge/QUIC-ShadowQuic-8a2be2?style=for-the-badge)](https://github.com/spongebob888/shadowquic)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
-[安装](#install) · [强制覆盖](#force) · [迁移](#migration) · [管理](#manage) · [退出码6](#exit6) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [装完怎么用](#offline)
+[安装](#install) · [重装](#force) · [迁移](#migration) · [管理](#manage) · [排错](#exit6) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [客户端](#offline)
 
 </div>
 
@@ -23,18 +23,12 @@
 **Alpine Linux x86_64 / AMD64，已运行 OpenRC，使用 root 登录。** 需要可访问 APK 源、GitHub Releases 和 WARP 注册服务。请整行复制，不要手动下载或替换二进制。升级会重启服务，先保留独立 SSH 连接。
 
 ```sh
-(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "806889bb3aaee5c3fa01b9de87bbadf02fef3b4868ce2c6e36c9a00c82ca026a  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
+(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "b4bcaba1e03b6859a68c9864da225743f841d3e4dbd07b26ebee590e27f6db03  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
 ```
 
 这一行先下载到临时文件，校验本版 SHA-256 和 Shell 语法，再保存为 `/root/install-warp-alpine.sh` 并运行。仅装 ShadowQuic 或 WARP：把末尾 `all` 换成 `quic` 或 `warp`，**只执行一次**。若校验失败，刷新本页后重试，不要跳过校验。更多说明见 [下载排错](OFFLINE-DOWNLOAD.md)。
 
-已经装过、撞到退出码 6、或者想从零来一遍，把末尾换成 `force`（全抹重装）、`force-warp`、`force-quic`：
-
-```sh
-sh /root/install-warp-alpine.sh force
-```
-
-`force` 会先清除本项目在本机的全部痕迹（服务、命令、配置、备份状态、旧 cron 保活），再走同一套 SHA-256 校验路径重新安装，因此退出码 6 不会出现。详见 [强制覆盖](#force)。
+> **已有服务？** 日常更新用 `all` 或单独的 `warp`、`quic`。需要重新生成配置才用 [重装](#force)。遇到退出码 6，请先[核对文件归属](#exit6)。
 
 看到 `[OK] all 安装和服务检查完成` 后，在 VPS 的交互终端执行：
 
@@ -52,9 +46,9 @@ switch-quic credentials
 | `warp` | 仅 WARP，SOCKS5 仅回环 `127.0.0.1:1080` |
 | `quic` | 仅 ShadowQUIC，默认 `[::]:1443` UDP、direct；按需设置防火墙 |
 | `migrate-warp` | 显式迁移原版 cron WARP，非通用接管工具 |
-| `force` | 从零强制覆盖：清除本项目全部痕迹后按 `all` 重装 |
-| `force-warp` | 同上，只处理 WARP |
-| `force-quic` | 同上，只处理 ShadowQUIC |
+| `force` | 依次重装 WARP、ShadowQUIC，并更新可选管理命令 |
+| `force-warp` | 仅重装 WARP，默认重新注册 |
+| `force-quic` | 仅重装 ShadowQUIC，生成新凭据，恢复默认端口与 direct 模式 |
 | `remove`、`uninstall` | 停止并移除受管理的 WARP、ShadowQUIC 程序和服务；保留配置、标记、备份、日志及可选模块 |
 
 安装器自动安装 Python 3、PyYAML、OpenRC、iproute2、procps、logrotate 等依赖。Python 用于安装和管理，不常驻转发。小内存机器请预留安装、备份与启动时的峰值空间。服务由 OpenRC supervise-daemon 管理。
@@ -69,38 +63,23 @@ switch-quic credentials
 - 原有模板保留自定义值；缺失模板从现有配置继承入站。多用户、外部用户库或复杂路由请先人工核对。旧版 `user1/changeme` 单用户模板会改用随机凭据。
 
 <a id="force"></a>
-## 强制覆盖与从零安装
+## 按模块重装
 
-`force` 面向「机器上已有本项目残留、但不想逐条排错」的场景。它把 `guard()` 要检查的东西直接清空，因此退出码 6 的所有分支都不会触发。
+**先确认安装脚本是新版。** 旧版（9360682）的单模块重装会清理另一个模块。请从[上方命令](#install)获取并校验新版，在执行前把末尾的 `all` 改为目标动作，不要重复运行。
 
-**执行顺序**：备份 → 停服务 → 退自启 → 结束本项目二进制进程 → 剥离 cron 保活 → 删程序与命令 → 删配置目录 → 挪走备份状态 → 端口预检 → 下载校验 → 正常安装。
+| 你的目的 | 选择 | 操作后要做什么 |
+|---|---|---|
+| 保留自定义配置升级 | `all`、`warp` 或 `quic` | 检查服务和当前模式 |
+| 重装 WARP，保留有效注册 | `WARP_FORCE_KEEP_REG=1 sh /root/install-warp-alpine.sh force-warp` | 检查本机 SOCKS 和外部请求 |
+| 重建三份 ShadowQUIC 配置 | `force-quic` | 同步客户端新凭据、端口和模式 |
+| 两个模块都重装 | `force` | 分别验收两项服务，核对客户端设置 |
 
-| 被清除的对象 | 说明 |
-|---|---|
-| `warp-go`、`shadowquic` 服务与 runlevel 链接 | 先 `rc-service stop` 再 `rc-update del` |
-| `/usr/local/bin/{warp,warpctl,warp-manager,shadowquic,switch-quic,quic-manager}` | 含两个 daemon 包装脚本与 manager `.py` |
-| `/etc/init.d/{warp-go,shadowquic}`、`/etc/logrotate.d/warp-alpine-*` | 服务定义与轮转配置 |
-| 含 `warp-keepalive` 的 crontab 行 | 这条是退出码 6 最常见成因 |
-| `/etc/shadowquic`、`/opt/warp-go` 整个目录 | 含归属标记、三份 YAML、`reg.json` |
-| `/var/lib/warp-alpine` | **挪到** `warp-alpine.bak-<纳秒>`，不直接删 |
+**执行顺序**：取得管理锁 → 检查归属与端口 → 下载并验证程序、准备新配置 → 估算剩余空间 → 备份全部选中模块的待改文件并回读 → 逐项停服、替换、启动、验活。重装 WARP 时，未指定保留或注册不存在会请求新注册。外部注册不能撤销。
 
-| 环境变量 | 作用 |
-|---|---|
-| `WARP_FORCE_KEEP_REG=1` | 暂存并回填 `reg.json`，不重新向 Cloudflare 注册（省配额） |
-| `WARP_FORCE_PORT=1` | 1080/1443 被**任意**进程占用时也结束它；默认只结束 exe 指向本项目二进制的进程 |
-
-```sh
-# 只强制一个模块，另一个原样不动
-sh /root/install-warp-alpine.sh force-quic
-sh /root/install-warp-alpine.sh force-warp
-
-# 保留注册 + 允许接管被占端口
-WARP_FORCE_KEEP_REG=1 WARP_FORCE_PORT=1 sh /root/install-warp-alpine.sh force
-```
-
-强制模式跳过的每一项都会打印 `[强制] 跳过检查: …`，事后可逐条核对放过了什么。仍可能失败的只剩四种：端口被外部进程占用（4）、下载摘要不符（5）、WARP 注册失败（1）、生成配置结构不合法（3）。
-
-**不随强制放宽的底线**：目标路径是符号链接一律拒绝（避免顺着软链写到别处）；下载后的 SHA-256 必须匹配；YAML 必须通过 `inbound()` 结构断言。
+- 单模块只修改选中的服务。依赖 WARP 的客户端可能在 WARP 重启期间短暂断流。
+- 不整目录清空，不清理旧 cron、其他项目或日志。未识别文件和端口冲突仍可能阻断重装。旧版定时任务请走[显式迁移](#migration)。
+- 旧环境变量 `WARP_FORCE` 和 `WARP_FORCE_PORT` 不再生效。不要通过重装接管其他进程。
+- 同一模块的旧备份按[保留规则](#rollback)轮转。双模块重装按服务提交，后一个失败不会撤销前一个已成功的服务。
 
 <a id="exit6"></a>
 ## 安装中断时怎么处理
@@ -111,6 +90,8 @@ WARP_FORCE_KEEP_REG=1 WARP_FORCE_PORT=1 sh /root/install-warp-alpine.sh force
 | 端口已占用（4） | 核实 TCP 1080 或配置中的 UDP 端口由谁管理；只正常停止确认属于自己的旧进程。 |
 | 摘要或版本校验失败（5） | 核对下载源与版本；不要直接覆盖正在运行的程序。 |
 | 配置无效（3） | 核对 YAML、last-mode、注册文件和旧账户设置。 |
+| 管理锁忙（7） | 等待已有任务结束后重试，不要手动删除锁。 |
+| 空间、备份或恢复异常（8） | 检查可用空间和备份目录，人工核对原服务状态。 |
 
 安装只检查所选模块。官方 x86_64 musl 0.4.12 可按完整摘要识别并升级到默认 0.4.15；其他版本见[版本与回滚](#rollback)。无标记时识别原版脚本、标准配置及其常见备份后缀，接管前按原目录备份到 `/var/lib/warp-alpine/adopt-*`。`all` 会先准备两个模块，再按服务独立提交；不是整机回滚。
 
@@ -225,7 +206,8 @@ curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io/ip   # 能回 IP 就是�
 - 默认固定 [ShadowQUIC 0.4.15](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) x86_64 musl 和 [warp v1](https://github.com/zhangweixy666/warp-/releases/tag/v1)，对照脚本内置 SHA-256。其他不低于 0.4.15 的 0.4.x 必须同时指定 `SHADOWQUIC_VERSION` 与可信的 `SHADOWQUIC_SHA256`。`SHADOWQUIC_FORCE=1` 强制重新下载。重装定制版本要再次指定目标版本和 SHA-256；未知摘要不会被自动降级。
 - 配置或升级按服务独立提交。备份目录 `/var/lib/warp-alpine/{config,upgrade}/`，每类每服务成功后保留最近 3 组。`index.json` 映射原路径到备份编号，null 表示此前不存在。备份含敏感信息，仅限 root。
 - 启动失败时尝试恢复改动文件、模式和旧运行状态；回滚失败按提示检查备份。**不是整机事务**：`all` 中 WARP 成功后，ShadowQUIC 失败不会撤回 WARP；系统包、外部注册和可选 sing-box 不在回滚范围内。
-- 启动检查验证服务、对应进程和端口；健康命令不代表真实客户端握手或所有站点可达。修改前保留独立备份。退出码 2 参数、3 部分配置检查、4 服务、5 摘要或版本、6 归属，其余错误非零。
+- `health` 分别报告本机监听和适用时的外部 HTTPS 请求；外部失败仍返回非零，并不单独证明本机进程异常。检查结果不保证客户端握手或公网可达。
+- 常见退出码：1 系统或未分类错误、2 参数、3 配置、4 服务、5 下载或校验、6 归属、7 忙、8 空间或备份恢复。
 
 <a id="test"></a>
 ## 回归与验收
@@ -241,7 +223,7 @@ SQ_TEST_BIN=/path/to/shadowquic python3 tests/test.py
 
 ### sing-box（可选模块）
 
-`all` 仅生成管理命令，遇到不同内容的同名命令会保留并提示，使用前先核实来源。
+`all` 和 `force` 会部署管理命令。识别到与 9360682 完全一致的四个旧版切换和备份脚本时，会留副本后升级；其他不同内容的同名命令保留并提示。
 
 安装程序与管理器（**不自动创建节点**）：
 
@@ -268,6 +250,8 @@ sb-restart     # 重启
 
 等价写法：`sh /root/install-warp-alpine.sh sb-on`
 
+新版 `sb-on` 保存原出口；`sb-off` 仅撤销本工具创建的出站，并恢复原有 `route.final`（包括原先未设置的情况）。已有同名外部出站或状态不一致会拒绝改写。新版切换工具要求标准 JSON。
+
 > 📌 `sb-on` / `sb-off` 只重启 sing-box，**不会**重启 ShadowQuic。
 > 📌 管理器脚本来自 [`-singbox1.3.x-vless-anytls`](https://github.com/zhangweixy666/-singbox1.3.x-vless-anytls)，默认跟随其 `main` 最新版；要钉死版本用 `SINGBOX_MANAGER_REF=<commit|tag|branch>`。
 
@@ -278,9 +262,11 @@ sb-restart     # 重启
 **备份与恢复**
 
 ```bash
-singbox-backup      # 备份 /etc/sing-box/
-singbox-restore     # 从备份恢复
+singbox-backup      # 手动快照：配置、参数文件和切换状态
+singbox-restore     # 校验并恢复最新 manual-* 组，重启失败时回滚
 ```
+
+备份位于 `/etc/sing-box/backups/`。恢复会还原备份时文件的存在状态；若当时没有参数文件，恢复时会移除当前参数文件，并先保留 `before-*` 快照。旧版散装备份请人工核对；新工具不会自动选用。证书不属于这三份文件。
 
 > `singbox-remove` 会**保留** `/etc/sing-box/` 下的配置、证书和备份，方便后续恢复。
 
@@ -288,13 +274,16 @@ singbox-restore     # 从备份恢复
 
 ## 📜 更新记录
 
-- 新增 `force` / `force-warp` / `force-quic`：从零强制覆盖模式，清空本项目痕迹后重装，消除退出码 6 排查成本。内嵌管理器新增 `soft()` 软化、`force_wipe()` 清场、`pids_of()` 按 exe 精确匹配进程；`WARP_FORCE_KEEP_REG`、`WARP_FORCE_PORT` 两个开关。
+- **重装与回滚**：移除全盘清理和强制结束占用进程的分支，新增按模块预备份、锁冲突提示及空间预检。
+- **可选模块**：sing-box 成组备份、恢复校验、原出口恢复、启动失败回滚。
 - 下载入口统一，分模块只读预检、旧版摘要识别、无标记接管备份和重复安装测试。
 
 - 第三轮：安装校验、模式回滚、OpenRC、hybrid、传输档位、健康检查与回归测试。
 - [二轮及更早记录](https://github.com/zhangweixy666/warp-/blob/e73d870/README.md)。
 
 ## 📦 源码与构建
+
+安装器源文件位于 [src/](src/)。修改 `bootstrap.sh.in`、`manager.py` 或 `singbox.py` 后运行 `python3 build.py`，生成单文件安装器并更新本文 SHA-256。提交前执行 `python3 build.py --check` 和 `python3 tests/test.py`，将源码、生成文件与 README 一并提交。安装端仍只需一个脚本。
 
 `warp-go-src-20260726-fixed.tar.gz` 是 `warp` 可执行文件的完整 Go 源码归档：
 

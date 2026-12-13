@@ -10,11 +10,7 @@ set -eu
 #
 # 模式：
 #   all            正常安装 / 升级（带归属检查）
-#   force          从零强制覆盖：先抹掉本项目全部痕迹，再正常安装
-#   force-warp     同上，只处理 WARP
-#   force-quic     同上，只处理 ShadowQuic
-#   WARP_FORCE_KEEP_REG=1 force   保留 reg.json，不重新注册 WARP
-#   WARP_FORCE_PORT=1 force       端口被外部进程占用时也结束它
+#   force | force-warp | force-quic: reset selected managed files transactionally
 # ==========================================
 
 if [ ! -f /etc/alpine-release ]; then
@@ -55,22 +51,7 @@ case "$ACTION" in
         exec "/usr/local/bin/$ACTION"
         ;;
     remove|uninstall|migrate-warp) ;;
-    force)
-        # 从零开始：先抹掉这个项目在机器上的一切痕迹，再走正常安装
-        ACTION="all"
-        WARP_FORCE=1
-        export WARP_FORCE
-        ;;
-    force-warp)
-        ACTION="warp"
-        WARP_FORCE=1
-        export WARP_FORCE
-        ;;
-    force-quic)
-        ACTION="quic"
-        WARP_FORCE=1
-        export WARP_FORCE
-        ;;
+    force|force-warp|force-quic) ;;
     *) echo '用法: all|warp|quic|force|force-warp|force-quic|migrate-warp|remove|singbox-install' >&2; exit 2 ;;
 esac
 [ "$(id -u)" = 0 ] || { echo '需要 root' >&2; exit 1; }
@@ -101,8 +82,6 @@ MARK = ".managed-by-warp-go"
 MANAGED = "# managed: warp-alpine-v3"
 MODES = ("direct", "socks", "hybrid")
 PROFILES = {"small": (400, 1.5, 6, 8), "balanced": (500, 2, 8, 12), "fast": (1000, 4, 16, 24)}
-FORCE = os.getenv("WARP_FORCE", "").strip().lower() in ("1", "true", "yes", "y", "on")
-FORCE_PORT = os.getenv("WARP_FORCE_PORT", "").strip().lower() in ("1", "true", "yes", "y", "on")
 WARP_SHA = "32f8c988a0ea72913dd1c4222adfe3b2c9dbed93d0aa0243a5d9ec957aeae3a0"
 SQ_SHA = "394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630"
 ASSET = "shadowquic-x86_64-linux-musl"
@@ -112,120 +91,6 @@ def require(ok, msg, code=1):
     if not ok:
         print("错误:", msg, file=sys.stderr)
         raise SystemExit(code)
-
-
-def soft(ok, msg, code=1):
-    """同 require，但 WARP_FORCE=1 时只告警不中断。"""
-    if ok:
-        return
-    if FORCE:
-        print("[强制] 跳过检查:", msg, file=sys.stderr)
-        return
-    require(False, msg, code)
-
-
-def pids_of(exe):
-    found = []
-    for p in Path("/proc").iterdir():
-        if not p.name.isdigit():
-            continue
-        try:
-            if (p / "exe").resolve() == exe:
-                found.append(int(p.name))
-        except OSError:
-            continue
-    return found
-
-
-def force_wipe():
-    """WARP_FORCE=1：抹掉本项目全部痕迹，让安装从零开始。"""
-    if not FORCE:
-        return
-    print("[强制] 从零重装：清除本项目在本机的全部痕迹", file=sys.stderr)
-    kept = None
-    reg = W / "reg.json"
-    if os.getenv("WARP_FORCE_KEEP_REG", "").strip().lower() in ("1", "true", "yes", "y", "on") and reg.is_file():
-        kept = reg.read_bytes()
-        print("[强制] 已暂存 reg.json，安装后回填（不重新注册 WARP）", file=sys.stderr)
-    for s in (SQ, WG):
-        run("rc-service", s, "stop", check=False, capture_output=True)
-        run("rc-update", "del", s, "default", check=False, capture_output=True)
-    for s in (SQ, WG):
-        exe = B / (SQ if s == SQ else "warp")
-        for pid in pids_of(exe):
-            try:
-                os.kill(pid, 15)
-            except OSError:
-                pass
-    time.sleep(1)
-    for s in (SQ, WG):
-        exe = B / (SQ if s == SQ else "warp")
-        for pid in pids_of(exe):
-            print("[强制] 结束残留进程", pid, exe, file=sys.stderr)
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
-    cron = run("crontab", "-l", capture_output=True, check=False)
-    if cron.returncode == 0 and "warp-keepalive" in cron.stdout:
-        keep = [x for x in cron.stdout.splitlines(True) if "warp-keepalive" not in x]
-        if keep:
-            run("crontab", "-", input="".join(keep), check=False)
-        else:
-            run("crontab", "-r", check=False, capture_output=True)
-        print("[强制] 已从 crontab 移除旧版保活行", file=sys.stderr)
-    for n in (
-        SQ, WG, "switch-quic", "quic-manager", "warpctl", "warp-manager",
-        "warp-keepalive.sh", "shadowquic-daemon.sh", "warp-alpine-daemon.sh",
-        "warp-alpine-shadowquic.py", "warp-alpine-warp-go.py",
-    ):
-        p = B / n
-        if p.is_symlink() or p.exists():
-            try:
-                p.unlink()
-            except OSError:
-                pass
-    for n in (SQ, WG):
-        p = I / n
-        if p.is_symlink() or p.exists():
-            try:
-                p.unlink()
-            except OSError:
-                pass
-    rl = Path("/etc/runlevels")
-    if rl.is_dir():
-        for lv in rl.iterdir():
-            if not lv.is_dir():
-                continue
-            for n in (SQ, WG):
-                p = lv / n
-                if p.is_symlink():
-                    p.unlink(missing_ok=True)
-    for n in ("warp-alpine-shadowquic", "warp-alpine-warp-go"):
-        p = L / n
-        if p.is_symlink() or p.exists():
-            try:
-                p.unlink()
-            except OSError:
-                pass
-    for d in (Q, W):
-        if d.is_symlink() or d.is_file():
-            d.unlink(missing_ok=True)
-        elif d.exists():
-            shutil.rmtree(d, ignore_errors=True)
-    if D.exists() and not D.is_symlink():
-        aside = D.with_name(D.name + ".bak-" + str(time.time_ns()))
-        try:
-            D.rename(aside)
-            print("[强制] 旧备份目录已挪到", aside, file=sys.stderr)
-        except OSError:
-            shutil.rmtree(D, ignore_errors=True)
-    for m in MODES:
-        (Path("/var/log") / ("shadowquic-" + m + ".log")).unlink(missing_ok=True)
-    if kept is not None:
-        W.mkdir(parents=True, exist_ok=True, mode=0o700)
-        atomic(W / "reg.json", kept)
-        print("[强制] reg.json 已回填", file=sys.stderr)
 
 
 def run(*args, check=True, timeout=45, **kw):
@@ -317,22 +182,25 @@ def release(service):
     return p, sha, url
 
 
-def binary(service, tmp):
+def binary(service, tmp, reset=False):
     p, sha, url = release(service)
     if service == SQ:
         tag = url.split('/')[-2].removeprefix('v')
     if (
-        p.is_file()
+        not reset and p.is_file()
         and digest(p) == sha
         and os.access(p, os.X_OK)
         and not (service == SQ and os.getenv("SHADOWQUIC_FORCE") == "1")
     ):
         return {}
     target = tmp / p.name
-    fetch(url, target, sha)
+    try:
+        fetch(url, target, sha)
+    except subprocess.SubprocessError:
+        require(False, '下载失败，未替换程序', 5)
     target.chmod(0o755)
     if service == SQ:
-        require(out(target, "-V").split()[-1] == tag, "下载版本不匹配", 5)
+        require(out(target, "-V").split()[-1:] == [tag], "下载版本不匹配", 5)
     return {p: (target, 0o755)}
 
 
@@ -538,12 +406,19 @@ LEGACY = {'warp-keepalive.sh': 'c93e3db93b8bee7a77ab528125c05faeb5adabda6d6d8d11
 SQ_OLD = "498c1b935c61a1e9c44f593c530bf8a666b9290598eb35202c5ab45760181b46"  # upstream v0.4.12 x86_64 musl
 
 
+def module_files(s):
+    if s == SQ:
+        return Q, SQ, {'quic-manager': 'menu', 'switch-quic': 'switch'}
+    require(s == WG, '未知服务', 2)
+    return W, 'warp', {'warpctl': 'warpctl', 'warp-manager': 'panel'}
+
+
 def guard(s, install=False):
     """Read-only, scoped to one service. No marker or backup before commit."""
-    root = Q if s == SQ else W
+    root, program, commands = module_files(s)
     mark = root / MARK
-    exe = B / (SQ if s == SQ else "warp")
-    names = ("switch-quic", "quic-manager") if s == SQ else ("warpctl", "warp-manager", "warp-keepalive.sh")
+    exe = B / program
+    names = [*commands] + (['warp-keepalive.sh'] if s == WG else [])
     generated = service(s)
     manager = B / ("warp-alpine-" + s + ".py")
     others = [*generated, manager, *(B / n for n in names)]
@@ -561,13 +436,13 @@ def guard(s, install=False):
                 for n in allowed
             )
             require(not item.is_symlink() and item.is_file(), "含链接或非常规文件 " + str(item), 6)
-            soft(ok, f"含未知文件 {item}，保留原状", 6)
+            require(ok, f"含未知文件 {item}，保留原状", 6)
     if install:
         _, desired, _ = release(s)
         if exe.exists():
             actual = digest(exe)
             trusted = {WARP_SHA} if s == WG else {SQ_SHA, SQ_OLD, desired}
-            soft(actual in trusted, f"{exe} 未知 SHA-256 {actual}，未执行或替换；请核实来源", 6)
+            require(actual in trusted, f"{exe} 未知 SHA-256 {actual}，未执行或替换；请核实来源", 6)
     for p in others:
         if not p.exists():
             continue
@@ -580,14 +455,14 @@ def guard(s, install=False):
             ok = txt.startswith("# Managed Alpine deployment.") and ('MANAGED = "' + MANAGED + '"') in txt
         else:
             ok = MANAGED in txt.splitlines()[:3]
-        soft(ok, f"{p} 不属于本项目，拒绝接管", 6)
+        require(ok, f"{p} 不属于本项目，拒绝接管", 6)
     return not managed and (root.exists() or any(p.exists() for p in [exe, *others]))
 
 
 def snapshot_legacy(s):
     # Preserve distinct paths even when bin, service and config have the same basename.
-    root = Q if s == SQ else W
-    names = (SQ, "switch-quic", "quic-manager") if s == SQ else ("warp", "warpctl", "warp-manager", "warp-keepalive.sh")
+    root, program, commands = module_files(s)
+    names = [program, *commands] + (['warp-keepalive.sh'] if s == WG else [])
     saved = Path(tempfile.mkdtemp(prefix="adopt-" + s + "-", dir=D))
     files = [*service(s), B / ("warp-alpine-" + s + ".py"), *(B / n for n in names)]
     if root.exists():
@@ -596,7 +471,7 @@ def snapshot_legacy(s):
         if not p.exists():
             continue
         if p.is_symlink() or not p.is_file():
-            soft(False, f"备份跳过非常规文件 {p}", 6)
+            require(False, f"备份跳过非常规文件 {p}", 6)
             continue
         copy = saved / p.relative_to('/')
         copy.parent.mkdir(parents=True, exist_ok=True)
@@ -605,38 +480,51 @@ def snapshot_legacy(s):
     print("旧版备份:", saved)
 
 
-def transact(s, changes, target=None, enable=False):
-    adopting = guard(s, enable)
-    old = mode() if s == SQ else "direct"
-    dest = target or old
-    require(dest in MODES, "非法模式", 2)
-    if s == SQ:
-        require(conf(dest).exists() or conf(dest) in changes, "缺少目标配置", 3)
-        if conf(dest) not in changes:
-            load(conf(dest))
-        if dest != "direct":
-            check_proxy()
-    if adopting:
-        snapshot_legacy(s)
+def snapshot(s, changes, enable):
     category = "upgrade" if enable else "config"
     group = D / category
     require(not group.is_symlink(), "备份目录为链接", 6)
     group.mkdir(exist_ok=True)
     snap = Path(tempfile.mkdtemp(prefix=s + "-", dir=group))
     prior = {}
-    fresh_root = Q if s == SQ else W
-    made_root = not fresh_root.exists()
     for n, p in enumerate(changes):
         require(not p.is_symlink(), "拒绝符号链接 " + str(p), 6)
         bak = snap / str(n)
         prior[p] = None
         if p.exists():
             shutil.copy2(p, bak)
-            require(digest(bak) == digest(p), "备份校验失败")
+            require(digest(bak) == digest(p), "备份校验失败", 8)
             prior[p] = bak
     atomic(
         snap / "index.json", json.dumps({str(p): b.name if b else None for p, b in prior.items()})
     )
+    return snap, prior
+
+
+def backup(s, changes, enable):
+    try:
+        if guard(s, enable):
+            snapshot_legacy(s)
+        return snapshot(s, changes, enable)
+    except OSError as e:
+        require(False, f'{s} 备份失败，未停止服务: {e}', 8)
+
+
+def transact(s, changes, target=None, enable=False, saved=None):
+    guard(s, enable)
+    old = mode() if s == SQ else 'direct'
+    dest = target or old
+    require(dest in MODES, '非法模式', 2)
+    if s == SQ:
+        require(conf(dest).exists() or conf(dest) in changes, '缺少目标配置', 3)
+        if conf(dest) not in changes:
+            load(conf(dest))
+        if dest != 'direct':
+            check_proxy()
+    snap, prior = saved or backup(s, changes, enable)
+    group = snap.parent
+    fresh_root = module_files(s)[0]
+    made_root = not fresh_root.exists()
     running = (I / s).exists() and rc(s, "status")
     enabled = (Path("/etc/runlevels/default") / s).is_symlink()
     if running:
@@ -672,7 +560,7 @@ def transact(s, changes, target=None, enable=False):
         if made_root and fresh_root.exists() and not any(fresh_root.iterdir()):
             fresh_root.rmdir()
         if running:
-            require(rc(s, "start") and ready(s, old), "旧服务恢复失败，备份 " + str(snap), 4)
+            require(rc(s, "start") and ready(s, old), "旧服务恢复失败，备份 " + str(snap), 8)
         print("已恢复事务前的文件与启停状态；备份:", snap, file=sys.stderr)
         raise
     print("已验证", s, dest if s == SQ else "127.0.0.1:1080")
@@ -750,71 +638,51 @@ def wrapper(s, action):
     )
 
 
-def prepare(s, tmp):
-    root = Q if s == SQ else W
+def prepare(s, tmp, reset=False):
+    root, _, commands = module_files(s)
     guard(s, True)
     if s == WG and (B / "warp-keepalive.sh").exists():
         cron = run("crontab", "-l", capture_output=True, check=False)
-        soft(cron.returncode == 0 or "no crontab" in cron.stderr.lower() or "no such file" in cron.stderr.lower(),
+        require(cron.returncode == 0 or "no crontab" in cron.stderr.lower() or "no such file" in cron.stderr.lower(),
              "无法核对旧版 crontab", 6)
         legacy = any("warp-keepalive.sh" in line and not line.lstrip().startswith("#")
                      for line in cron.stdout.splitlines())
-        if legacy and FORCE:
-            keep = [x for x in cron.stdout.splitlines(True) if "warp-keepalive.sh" not in x]
-            if keep:
-                run("crontab", "-", input="".join(keep), check=False)
-            else:
-                run("crontab", "-r", check=False, capture_output=True)
-            print("[强制] 已从 crontab 移除旧版保活行", file=sys.stderr)
-            legacy = False
-        soft(not legacy, "检测到旧版 cron 保活，请先按 README 执行 migrate-warp", 6)
-    if not (I / s).exists() or not rc(s, "status"):
-        port = 1080
-        if s == SQ:
-            active = conf(mode())
-            active = active if active.exists() else next((conf(m) for m in MODES if conf(m).exists()), None)
-            port = int(inbound(load(active))["bind-addr"].rsplit(":", 1)[1]) if active else 1443
+        require(not legacy, "检测到旧版 cron 保活，请先按 README 执行 migrate-warp", 6)
+    port = 1080 if s == WG else 1443
+    active_port = port
+    if s == SQ:
+        active = conf(mode())
+        active = active if active.exists() else next((conf(m) for m in MODES if conf(m).exists()), None)
+        if active:
+            active_port = int(inbound(load(active))['bind-addr'].rsplit(':', 1)[1])
+        if not reset:
+            port = active_port
+    if port != active_port or not (I / s).exists() or not rc(s, 'status'):
         probe = "-lun" if s == SQ else "-ltn"
-        if out("ss", "-H", probe, "sport", "=", ":" + str(port)):
-            if FORCE_PORT:
-                rows = out("ss", "-H", "-lunp" if s == SQ else "-ltnp", "sport", "=", ":" + str(port))
-                for pid in sorted(set(re.findall(r"pid=(\d+)", rows))):
-                    print("[强制端口] 结束占用 %s 的进程 %s" % (port, pid), file=sys.stderr)
-                    try:
-                        os.kill(int(pid), 9)
-                    except OSError:
-                        pass
-                time.sleep(1)
-            elif FORCE:
-                rows2 = out("ss", "-H", "-lunp" if s == SQ else "-ltnp", "sport", "=", ":" + str(port))
-                for pid in sorted(set(re.findall(r"pid=(\d+)", rows2))):
-                    try:
-                        if Path("/proc").joinpath(pid, "exe").resolve() == B / (SQ if s == SQ else "warp"):
-                            print("[强制] 结束本项目残留进程", pid, file=sys.stderr)
-                            os.kill(int(pid), 9)
-                    except OSError:
-                        pass
-                time.sleep(1)
         require(not out("ss", "-H", probe, "sport", "=", ":" + str(port)),
                 f"{s} 端口 {port} 被非本服务进程占用，请确认并正常停止原进程后重试", 4)
-    changes = binary(s, tmp)
+    changes = binary(s, tmp, reset)
     changes.update(service(s))
     changes[root / MARK] = (MANAGED + "\n", 0o600)
     changes[B / ("warp-alpine-" + s + ".py")] = (Path(__file__), 0o700)
     first = s == SQ and not any(conf(m).exists() for m in MODES)
     if s == SQ:
-        changes.update(configs())
-        commands = {"quic-manager": "menu", "switch-quic": "switch"}
+        if reset:
+            base = fresh()
+            changes.update({conf(m): (encode(routed(base, m)), 0o600) for m in MODES})
+            changes[Q / 'last-mode'] = ('direct\n', 0o600)
+        else:
+            changes.update(configs())
     else:
-        commands = {"warpctl": "warpctl", "warp-manager": "panel"}
-        if not (W / "reg.json").exists():
+        renew = reset and os.getenv('WARP_FORCE_KEEP_REG') != '1'
+        if renew or not (W / "reg.json").exists():
             exe = changes[B / "warp"][0] if B / "warp" in changes else B / "warp"
             run(exe, "-reg", cwd=tmp, capture_output=True, timeout=90)
             reg = tmp / "reg.json"
             require(reg.exists() and json.loads(reg.read_text()).get("id"), "WARP 注册失败")
             changes[W / "reg.json"] = (reg, 0o600)
-    if s == WG and (W / "reg.json").exists():
-        soft(
+    if s == WG and (W / 'reg.json') not in changes and (W / "reg.json").exists():
+        require(
             not (W / "reg.json").is_symlink()
             and json.loads((W / "reg.json").read_text()).get("id"),
             "注册文件无效",
@@ -822,12 +690,12 @@ def prepare(s, tmp):
         )
     for cmd, action in commands.items():
         changes[B / cmd] = (wrapper(s, action), 0o755)
-    return changes, first
+    return changes, first or (s == SQ and reset)
 
 
-def install(s, tmp, prepared=None):
+def install(s, tmp, prepared=None, saved=None):
     changes, first = prepared if prepared is not None else prepare(s, tmp)
-    transact(s, changes, enable=True)
+    transact(s, changes, target='direct' if first and s == SQ and saved else None, enable=True, saved=saved)
     if first:
         print(
             "凭据已保存于 /etc/shadowquic/server-direct.yaml（600）。本机 root 可用 switch-quic credentials 查看。"
@@ -846,6 +714,7 @@ def status(s, full=False):
     )
     if not full:
         return
+    print('本机服务/进程/监听:', '正常' if pid else '异常')
     require(pid, "未通过服务与监听检查", 4)
     print(out("ps", "-p", pid, "-o", "pid,rss,%cpu,etime,comm"))
     print("文件系统可用 MiB:", shutil.disk_usage("/").free // 1048576)
@@ -857,7 +726,13 @@ def status(s, full=False):
         if m == "hybrid":
             print("UDP 经 VPS 直连，不经 WARP")
     if s == WG or m != "direct":
-        print("SOCKS HTTPS 出口:", check_proxy())
+        try:
+            print('外部 HTTPS 请求正常，出口:', check_proxy())
+        except SystemExit:
+            print('部分异常：本机监听正常，外部请求失败，请分别检查代理和回显站。', file=sys.stderr)
+            raise
+    else:
+        print('外部请求：直连模式，未测试')
 
 
 def remove(services):
@@ -868,9 +743,8 @@ def remove(services):
             require(rc(s, "stop"), "停止失败", 4)
         if (Path("/etc/runlevels/default") / s).is_symlink():
             run("rc-update", "del", s, "default")
-        names = (
-            [SQ, "switch-quic", "quic-manager"] if s == SQ else ["warp", "warpctl", "warp-manager"]
-        )
+        _, program, commands = module_files(s)
+        names = [program, *commands]
         for p in [*service(s), B / ("warp-alpine-" + s + ".py"), *(B / n for n in names)]:
             p.unlink(missing_ok=True)
         print(s, "已卸载，保留配置、标记、日志、备份及可选 sing-box 模块")
@@ -1039,18 +913,40 @@ def migrate():
     print("已迁移，旧文件备份：", saved)
 
 
+def check_space(plans):
+    # Downloaded candidates already occupy D. Count backups and destination writes per device.
+    needs = {}
+    def reserve(p, n):
+        while not p.exists():
+            p = p.parent
+        item = needs.setdefault(p.stat().st_dev, [p, 4 * 1024**2])
+        item[1] += n + 4096
+    for changes, _ in plans.values():
+        for p, (value, _) in changes.items():
+            if p.exists():
+                reserve(D, p.stat().st_size)
+            reserve(p.parent, value.stat().st_size if isinstance(value, Path) else
+                    len(value.encode() if isinstance(value, str) else value))
+    for p, needed in needs.values():
+        require(shutil.disk_usage(p).free >= needed, f'空间不足: {p} 预估需 {needed} 字节', 8)
+
+
 def main(action, *args):
     require(os.geteuid() == 0, "需要 root")
     os.umask(0o077)
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     if action in ("menu", "panel"):
         return menu(action == "panel")
-    force_wipe()
+    if action in ('switch', 'warpctl') and (not args or args[0] in ('status', 'st', 'health')):
+        return manage(SQ if action == 'switch' else WG, args)
     require(not D.is_symlink() and not (D / "lock").is_symlink(), "状态目录或锁文件为链接", 6)
     D.mkdir(parents=True, exist_ok=True)
     D.chmod(0o700)
     with (D / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            require(False, '已有管理任务执行中，请稍后重试', 7)
         if action == "migrate-warp":
             return migrate()
         if action in ("switch", "warpctl"):
@@ -1058,21 +954,27 @@ def main(action, *args):
         if action in ("remove", "uninstall"):
             chosen = [s for s, r in [(SQ, Q), (WG, W)] if r.exists() or (I / s).exists()]
             return remove(chosen)
+        reset_actions = {'force': 'all', 'force-warp': 'warp', 'force-quic': 'quic'}
+        reset = action in reset_actions
+        action = reset_actions.get(action, action)
         services = {"all": [WG, SQ], "warp": [WG], "quic": [SQ]}[action]
         for s in services:
             guard(s, True)
         with tempfile.TemporaryDirectory(dir=D) as tmp:
             # Validate QUIC first, before requesting a new external WARP registration.
-            plans = {s: prepare(s, Path(tmp)) for s in reversed(services)}
+            plans = {s: prepare(s, Path(tmp), reset) for s in reversed(services)}
+            check_space(plans)
+            saved = {s: backup(s, plans[s][0], True) for s in services} if reset else {}
             for s in services:
-                install(s, Path(tmp), plans[s])
+                install(s, Path(tmp), plans[s], saved.get(s))
 
 
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
-    except yaml.YAMLError:
-        sys.exit("YAML 解析失败，请检查格式")
+    except (yaml.YAMLError, json.JSONDecodeError):
+        print('配置解析失败，请检查格式', file=sys.stderr)
+        sys.exit(3)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
         sys.exit("操作失败: " + str(e))
 WARP_PY
@@ -1082,54 +984,14 @@ setup_sb_switches() {
     # sing-box 开关脚本
     cat > "$TMPDIR/optional/sb-on" << 'SBON'
 #!/bin/sh
-set -eu
-CONFIG=/etc/sing-box/config.json
-BIN=/usr/local/bin/sing-box
-[ -f "$CONFIG" ] || { echo "[错误] 未找到 $CONFIG"; exit 1; }
-[ -x "$BIN" ] || { echo "[错误] 未找到 $BIN"; exit 1; }
-command -v jq >/dev/null 2>&1 || { echo "[错误] 未找到 jq"; exit 1; }
-mkdir -p /etc/sing-box/backups
-cp -p "$CONFIG" "/etc/sing-box/backups/config.json.before-warp-$(date +%Y%m%d_%H%M%S)"
-jq 'if any(.outbounds[]?; .tag == "warp") then . else .outbounds += [{"type":"socks","tag":"warp","server":"127.0.0.1","server_port":1080,"version":"5"}] end | .route.final = "warp"' "$CONFIG" > "$CONFIG.tmp"
-"$BIN" check -c "$CONFIG.tmp"
-# 保持 600：配置含凭据，直接 mv 会放宽为 644
-chmod 600 "$CONFIG.tmp" 2>/dev/null || true
-mv "$CONFIG.tmp" "$CONFIG"
-mkdir -p /var/log/sing-box
-rc-service sing-box restart >/dev/null 2>&1 || rc-service sing-box start >/dev/null 2>&1
-sleep 1
-if rc-service sing-box status >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; then
-    echo "[✓] sing-box 已接入 WARP"
-else
-    echo "[✗] sing-box 启动失败，查看日志: tail -n 50 /var/log/sing-box/sing-box.log"
-    exit 1
-fi
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py on
 SBON
 
     cat > "$TMPDIR/optional/sb-off" << 'SBOFF'
 #!/bin/sh
-set -eu
-CONFIG=/etc/sing-box/config.json
-BIN=/usr/local/bin/sing-box
-[ -f "$CONFIG" ] || { echo "[错误] 未找到 $CONFIG"; exit 1; }
-[ -x "$BIN" ] || { echo "[错误] 未找到 $BIN"; exit 1; }
-command -v jq >/dev/null 2>&1 || { echo "[错误] 未找到 jq"; exit 1; }
-mkdir -p /etc/sing-box/backups
-cp -p "$CONFIG" "/etc/sing-box/backups/config.json.before-direct-$(date +%Y%m%d_%H%M%S)"
-jq 'del(.outbounds[]? | select(.tag == "warp")) | if .route.final == "warp" then .route.final = "direct" else . end' "$CONFIG" > "$CONFIG.tmp"
-"$BIN" check -c "$CONFIG.tmp"
-# 保持 600：配置含凭据，直接 mv 会放宽为 644
-chmod 600 "$CONFIG.tmp" 2>/dev/null || true
-mv "$CONFIG.tmp" "$CONFIG"
-mkdir -p /var/log/sing-box
-rc-service sing-box restart >/dev/null 2>&1 || rc-service sing-box start >/dev/null 2>&1
-sleep 1
-if rc-service sing-box status >/dev/null 2>&1 && pgrep -x sing-box >/dev/null 2>&1; then
-    echo "[✓] sing-box 已切换为直连"
-else
-    echo "[✗] sing-box 启动失败，查看日志: tail -n 50 /var/log/sing-box/sing-box.log"
-    exit 1
-fi
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py off
 SBOFF
     cat > "$TMPDIR/optional/sb-restart" << 'SBRESTART'
 #!/bin/sh
@@ -1256,34 +1118,14 @@ SBR
 
     cat > "$TMPDIR/optional/singbox-backup" << 'SBB'
 #!/bin/sh
-set -eu
-C=/etc/sing-box/config.json
-[ -f "$C" ] || { echo "[错误] 配置不存在"; exit 1; }
-D=/etc/sing-box/backups
-mkdir -p "$D"
-T=$(date +%Y%m%d_%H%M%S)
-cp -p "$C" "$D/config.json.$T"
-[ ! -f /etc/sing-box/params.env ] || cp -p /etc/sing-box/params.env "$D/params.env.$T"
-echo "[✓] 已备份: $D/config.json.$T"
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py backup
 SBB
 
     cat > "$TMPDIR/optional/singbox-restore" << 'SBRST'
 #!/bin/sh
-set -eu
-D=/etc/sing-box/backups
-C=/etc/sing-box/config.json
-[ -d "$D" ] || { echo "[错误] 没有备份目录"; exit 1; }
-B=$(ls -1t "$D"/config.json.* 2>/dev/null | head -1 || true)
-[ -n "$B" ] || { echo "[错误] 没有可恢复的备份"; exit 1; }
-cp -p "$C" "$C.before-restore.$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
-cp -p "$B" "$C"
-if /usr/local/bin/sing-box check -c "$C"; then
-    rc-service sing-box restart 2>/dev/null || true
-    echo "[✓] 已恢复: $B"
-else
-    echo "[✗] 恢复后的配置校验失败，保留当前文件备份"
-    exit 1
-fi
+# managed: warp-alpine-v3
+exec /usr/bin/python3 -I /usr/local/bin/warp-alpine-sb.py restore
 SBRST
 
     cat > "$TMPDIR/optional/singbox-warp-on" << 'SBWO'
@@ -1312,21 +1154,222 @@ SBRM
 }
 
 
-if [ "$ACTION" = all ]; then
+if [ "$ACTION" = all ] || [ "$ACTION" = force ]; then
     mkdir "$TMPDIR/optional"
     setup_sb_switches
     setup_singbox_commands
-    for src in "$TMPDIR"/optional/*; do
+    cat > "$TMPDIR/optional/warp-alpine-sb.py" <<'SB_PY'
+# managed: warp-alpine-v3
+"""Transactional helpers for the optional sing-box module."""
+import copy
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path('/etc/sing-box')
+BIN = '/usr/local/bin/sing-box'
+NAMES = ('config.json', 'params.env', '.warp-route.json')
+WARP = dict(type='socks', tag='warp', server='127.0.0.1', server_port=1080, version='5')
+
+
+def atomic(p, data):
+    if data is None:
+        p.unlink(missing_ok=True)
+        return
+    with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, p)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def read(directory):
+    result = {}
+    for name in NAMES:
+        p = directory / name
+        if p.is_symlink() or (p.exists() and not p.is_file()):
+            raise ValueError('拒绝非常规文件: ' + name)
+        result[name] = p.read_bytes() if p.exists() else None
+    return result
+
+
+def hashes(data):
+    return {k: hashlib.sha256(v).hexdigest() if v is not None else None for k, v in data.items()}
+
+
+def save(directory, data, kind):
+    dest = directory / f'{kind}-{time.time_ns()}'
+    dest.mkdir(mode=0o700)
+    for name, value in data.items():
+        atomic(dest / name, value)
+    if read(dest) != data:
+        raise OSError('备份回读不一致')
+    atomic(dest / 'index.json', json.dumps(hashes(data)).encode())
+    print('已备份:', dest)
+
+
+def latest(directory):
+    choices = [p for p in directory.glob('manual-*') if not p.is_symlink() and p.is_dir()]
+    if not choices:
+        raise ValueError('没有新版手动备份；旧备份保留，需人工核对')
+    path = max(choices, key=lambda p: p.name)
+    data = read(path)
+    if hashes(data) != json.loads((path / 'index.json').read_bytes()):
+        raise ValueError('备份校验失败')
+    return data
+
+
+def encode(obj):
+    return (json.dumps(obj, ensure_ascii=False, indent=2) + '\n').encode()
+
+
+def switch(old, cmd):
+    new = dict(old)
+    c = json.loads(old['config.json'])
+    out = c.get('outbounds', [])
+    tagged = [x for x in out if x.get('tag') == 'warp']
+    route = c.get('route', {})
+    state = old['.warp-route.json']
+    if state is not None and (tagged != [WARP] or route.get('final') != 'warp'):
+        raise ValueError('切换后配置已被外部修改，请手动核对')
+    if cmd == 'on':
+        if state is not None:
+            return old
+        if tagged or route.get('final') == 'warp':
+            raise ValueError('保留已有 warp 出站；不接管旧版或外部配置')
+        new['.warp-route.json'] = encode({'route': 'route' in c, 'out': 'outbounds' in c,
+                                          'previous': {k: v for k, v in route.items() if k == 'final'}})
+        c.setdefault('outbounds', []).append(copy.copy(WARP))
+        c.setdefault('route', {})['final'] = 'warp'
+    else:
+        if state is None:
+            if tagged or route.get('final') == 'warp':
+                raise ValueError('无本项目切换记录，保留现有路由')
+            return old
+        meta = json.loads(state)
+        out.remove(WARP)
+        route.pop('final')
+        route.update(meta['previous'])
+        if not meta['route'] and not route:
+            del c['route']
+        if not meta['out'] and not out:
+            del c['outbounds']
+        new['.warp-route.json'] = None
+    new['config.json'] = encode(c)
+    return new
+
+
+def rc(action):
+    return subprocess.run(['rc-service', 'sing-box', action], capture_output=True, timeout=45).returncode == 0
+
+
+def activate():
+    if rc('restart') or rc('start'):
+        time.sleep(1)
+        if rc('status') and not subprocess.run(['pgrep', '-x', 'sing-box'], stdout=subprocess.DEVNULL).returncode:
+            return
+    raise RuntimeError('sing-box 未就绪')
+
+
+def apply(cmd):
+    directory = ROOT / 'backups'
+    if directory.is_symlink():
+        raise ValueError('拒绝链接备份目录')
+    directory.mkdir(mode=0o700, exist_ok=True)
+    old = read(ROOT)
+    if cmd == 'restore':
+        new = latest(directory)
+    elif old['config.json'] is None:
+        raise ValueError('缺少配置')
+    elif cmd == 'backup':
+        return save(directory, old, 'manual')
+    else:
+        new = switch(old, cmd)
+        if new == old:
+            print('无需切换')
+            return
+    with tempfile.TemporaryDirectory(dir=ROOT) as td:
+        candidate = Path(td) / 'config.json'
+        atomic(candidate, new['config.json'])
+        subprocess.run([BIN, 'check', '-c', candidate], check=True, timeout=30)
+    save(directory, old, 'before-' + cmd)
+    running = rc('status')
+    try:
+        for k in NAMES:
+            if old[k] != new[k]:
+                atomic(ROOT / k, new[k])
+        activate()
+    except BaseException:
+        try:
+            for k in NAMES:
+                if old[k] != new[k]:
+                    atomic(ROOT / k, old[k])
+            if running:
+                activate()
+            elif rc('status') and not rc('stop'):
+                raise RuntimeError('无法停止新服务')
+        except Exception as e:
+            raise SystemExit('恢复失败，请检查最近的 before 备份: ' + str(e)) from e
+        print('已恢复原配置与运行状态', file=sys.stderr)
+        raise
+    print('sing-box 操作完成，服务已就绪:', cmd)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    if os.geteuid() or ROOT.is_symlink() or not ROOT.is_dir() or (ROOT / '.warp.lock').is_symlink():
+        sys.exit('请检查权限和 sing-box 目录')
+    if sys.argv[1:] not in (['backup'], ['restore'], ['on'], ['off']):
+        sys.exit(2)
+    with (ROOT / '.warp.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            apply(sys.argv[1])
+        except BlockingIOError:
+            sys.exit(7)
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as e:
+            sys.exit('操作失败: ' + str(e))
+SB_PY
+    # Publish the checked helper before any command that invokes it.
+    for src in "$TMPDIR"/optional/warp-alpine-sb.py "$TMPDIR"/optional/*; do
+        [ -f "$src" ] || continue
         dst=/usr/local/bin/${src##*/}
+        perm=755
+        case "$dst" in */warp-alpine-sb.py) perm=700;; esac
         if [ -L "$dst" ] || [ -e "$dst" ]; then
-            if [ ! -L "$dst" ] && [ -f "$dst" ] && cmp -s "$src" "$dst"; then
-                [ -x "$dst" ] || chmod 755 "$dst"
-            else
-                echo "[!] 保留已有可选命令，未覆盖：$dst" >&2
+            if [ -L "$dst" ] || [ ! -f "$dst" ]; then
+                echo "拒绝覆盖非常规文件: $dst" >&2
+                exit 6
             fi
-            continue
+            if cmp -s "$src" "$dst"; then
+                chmod "$perm" "$dst"
+                continue
+            fi
+            sum=$(sha256sum "$dst")
+            case "${dst##*/}:${sum%% *}" in
+                sb-on:b58c840425ccbd6fd527715adbc8b36c8893a884b47d55688e83b45c769c8395) ;;
+                sb-off:7f4a2c3015c4f04b58fe818a3dad34080e4fe21496fb8c8fbb7d2b8bf07b4580) ;;
+                singbox-backup:a4231d986b64b94ff7b404af93f463dad38231aaafbc7cbf5265b1e80e34dbac) ;;
+                singbox-restore:6efcaca739718490ec93dcad21a6cbf4992da43dd384eed02f7c584b819d290a) ;;
+                warp-alpine-sb.py:*) head -1 "$dst" | grep -qx '# managed: warp-alpine-v3' || exit 6 ;;
+                *) echo "[!] 保留已有可选命令，未覆盖：$dst" >&2; continue ;;
+            esac
+            saved=$(mktemp "$dst.before.XXXXXXXX")
+            cp -p "$dst" "$saved"
+            cmp -s "$dst" "$saved" || exit 8
         fi
-        sh -n "$src" && chmod 755 "$src" || exit 1
+        if [ "$perm" = 755 ]; then sh -n "$src"; else python3 -I -m py_compile "$src"; fi
+        chmod "$perm" "$src"
         mv "$src" "$dst"
     done
 fi
