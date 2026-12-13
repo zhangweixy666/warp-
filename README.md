@@ -13,7 +13,7 @@
 [![ShadowQuic](https://img.shields.io/badge/QUIC-ShadowQuic-8a2be2?style=for-the-badge)](https://github.com/spongebob888/shadowquic)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 
-[安装](#install) · [迁移](#migration) · [管理](#manage) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [离线下载](#offline)
+[安装](#install) · [迁移](#migration) · [管理](#manage) · [档位](#profiles) · [验收](#test) · [回滚](#rollback) · [wget 下载](#offline)
 
 </div>
 
@@ -75,33 +75,56 @@ warpctl health                        # 另有 status / start / stop / restart /
 配置位于 `/etc/shadowquic/server-{direct,socks,hybrid}.yaml`，`last-mode` 选择当前模式。统一修改会重新序列化 YAML，注释可能丢失；切换、编辑、改密、改档和改日志都会启动或重启服务。模板初建权限 600。新装默认 warn，日志在 `/var/log/shadowquic-<模式>.log` 与 `/opt/warp-go/warp.log`。logrotate 在检查时超过 5 MiB 才轮转，压缩保留 3 份，并非硬性容量上限；确认 crond 和 periodic 调度有效。
 
 <a id="offline"></a>
-## 📥 补充下载 / 离线安装
+## 📥 wget 下载命令
 
-安装器的每个二进制都是**单地址 + SHA-256 钉死**，不做镜像重试。GitHub 直连不稳时，正确做法是「本机取包 → 传上 VPS → 预置到检查路径 → 让安装器自己判定已就绪」，而不是反复重跑。完整步骤、传输与排错见 **[OFFLINE-DOWNLOAD.md](OFFLINE-DOWNLOAD.md)**。
+安装器内部用 `curl`，但环境里只要 `wget` 也能把三个资产拉下来。下面是直接可粘的 wget 命令，地址与安装器完全一致；拉完必须比对 `WARP_SHA` / `SQ_SHA`，不符不要用。
 
 ```sh
-# 1) 能上网的机器上取包
-wget -O warp https://github.com/zhangweixy666/warp-/releases/download/v1/warp
-wget -O shadowquic-x86_64-linux-musl   https://github.com/spongebob888/shadowquic/releases/download/v0.4.15/shadowquic-x86_64-linux-musl
-wget -O singbox-manager.sh   https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/singbox-manager.sh
-sha256sum warp shadowquic-x86_64-linux-musl   # 对照脚本 WARP_SHA / SQ_SHA
+mkdir -p /root/pkg && cd /root/pkg
 
-# 2) 传到 VPS 后预置（摘要与执行位齐了，安装器就跳过下载）
+# WARP 内核（v1 资产名就叫 warp，无后缀）
+wget -c -O warp \
+  https://github.com/zhangweixy666/warp-/releases/download/v1/warp
+
+# ShadowQuic 0.4.15 x86_64 musl
+wget -c -O shadowquic-x86_64-linux-musl \
+  https://github.com/spongebob888/shadowquic/releases/download/v0.4.15/shadowquic-x86_64-linux-musl
+
+# sing-box 管理器脚本（可选模块用）
+wget -c -O singbox-manager.sh \
+  https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/singbox-manager.sh
+
+# 校验收尾
+sha256sum warp shadowquic-x86_64-linux-musl singbox-manager.sh
+grep -E '^(WARP_SHA|SQ_SHA)' /root/install-warp-alpine.sh
+```
+
+| 资产 | 应得 SHA-256 |
+|---|---|
+| `warp` | `32f8c988a0ea72913dd1c4222adfe3b2c9dbed93d0aa0243a5d9ec957aeae3a0` |
+| `shadowquic-x86_64-linux-musl` | `394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630` |
+
+若 GitHub 直连超时，改用代理或中转（`wget` 支持环境变量）：
+
+```sh
+# HTTP 代理
+wget -c -e use_proxy=yes -e https_proxy=http://<代理IP>:<端口> -O warp <地址>
+
+# 已经在中转机下载好，在 VPS 上从内网 HTTP 服务拉
+python3 -m http.server 8899        # 中转机，在包所在目录执行
+wget -c -P /root/pkg http://<中转机IP>:8899/warp
+```
+
+下载完毕放到安装器认的路径并给执行位（也可跳过这部，直接 `sh install-warp-alpine.sh` 让它自己下）：
+
+```sh
 install -m 0755 warp shadowquic-x86_64-linux-musl /usr/local/bin/
 mv /usr/local/bin/shadowquic-x86_64-linux-musl /usr/local/bin/shadowquic
 install -m 0755 singbox-manager.sh /usr/local/bin/singbox-manager.sh
-/usr/local/bin/shadowquic -V                  # 必须回 0.4.15
+/usr/local/bin/shadowquic -V      # 必须回 0.4.15
 ```
 
-| 资产 | 落地路径 | 内置 SHA-256 |
-|---|---|---|
-| `warp`（v1） | `/usr/local/bin/warp` | `32f8c988…aeae3a0` |
-| `shadowquic-x86_64-linux-musl`（0.4.15） | `/usr/local/bin/shadowquic` | `394decdc…5eb3630` |
-| `singbox-manager.sh`（main） | `/usr/local/bin/singbox-manager.sh` | 首行 `#!/bin/sh` |
-
-已就绪的判断条件：路径存在 + 摘要等于内置 SHA-256 + 有执行位。三者缺一，安装器就会重新联网下载，所以 `chmod 755` 和路径不能写错。
-
-`SHADOWQUIC_FORCE=1` 会强制重下，离线装不要设。`apk add` 那一步不会被跳过，Alpine 源必须可达。
+细节与排错见 **[OFFLINE-DOWNLOAD.md](OFFLINE-DOWNLOAD.md)**。
 
 <a id="profiles"></a>
 ## 传输档位
