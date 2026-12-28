@@ -9,8 +9,8 @@ set -eu
 # 仅支持 Alpine Linux x86_64
 #
 # 模式：
-#   all            正常安装 / 升级（带归属检查）
-#   force | force-warp | force-quic: reset selected managed files transactionally
+#   all            正常安装 / 升级
+#   force | force-warp | force-quic: reset selected module configuration
 # ==========================================
 
 if [ ! -f /etc/alpine-release ]; then
@@ -50,9 +50,9 @@ case "$ACTION" in
         [ -x "/usr/local/bin/$ACTION" ] || { echo "[错误] $ACTION 尚未安装，请先运行默认安装"; exit 1; }
         exec "/usr/local/bin/$ACTION"
         ;;
-    remove|uninstall|migrate-warp) ;;
+    remove|uninstall) ;;
     force|force-warp|force-quic) ;;
-    *) echo '用法: all|warp|quic|force|force-warp|force-quic|migrate-warp|remove|singbox-install' >&2; exit 2 ;;
+    *) echo '用法: all|warp|quic|force|force-warp|force-quic|remove|singbox-install' >&2; exit 2 ;;
 esac
 [ "$(id -u)" = 0 ] || { echo '需要 root' >&2; exit 1; }
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

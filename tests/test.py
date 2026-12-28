@@ -72,41 +72,28 @@ class Test(unittest.TestCase):
     def test_guard(self):
         a = self.a
         (a.Q / a.MARK).unlink()
-        a.guard(a.SQ, True)
-        self.assertFalse((a.Q / a.MARK).exists())
+        self.assertFalse(a.guard(a.SQ, True))
         (a.Q / "foreign").touch()
+        self.assertFalse(a.guard(a.SQ, True))
+        a.conf("direct").symlink_to(a.Q / "foreign")
         with self.assertRaises(SystemExit):
             a.guard(a.SQ, True)
-        (a.Q / a.MARK).touch()
-        (a.I / a.SQ).write_text("# foreign")
-        with self.assertRaises(SystemExit):
-            a.guard(a.SQ)
 
-    def test_cross_service_and_no_side_effects(self):
+    def test_cross_service_direct_overwrite(self):
         a = self.a
         (a.Q / a.MARK).unlink()
         (a.B / a.SQ).write_bytes(b'unknown')
-        with patch.object(a, 'out') as call:
+        with patch.object(a, "out", return_value="shadowquic 0.4.15"):
             a.guard(a.WG, True)
-            with self.assertRaises(SystemExit) as err:
-                a.guard(a.SQ, True)
-            self.assertEqual(err.exception.code, 6)
-            call.assert_not_called()
+            self.assertFalse(a.guard(a.SQ, True))
         self.assertFalse((a.W / a.MARK).exists())
-        self.assertFalse(list(a.D.iterdir()))
 
     def test_unknown_and_symlink(self):
         a = self.a
         (a.Q / a.MARK).unlink()
-        old = a.Q / 'server-direct.yaml.save'
-        old.write_text('backup')
-        a.guard(a.SQ, True)
-        for path in (a.Q / '.unrelated', a.Q / 'strange.bak', a.Q / 'server-direct.yaml.bak.exe'):
-            path.touch()
-            with self.assertRaises(SystemExit):
-                a.guard(a.SQ, True)
-            path.unlink()
-        a.conf('direct').symlink_to(old)
+        (a.Q / ".unrelated").touch()
+        self.assertFalse(a.guard(a.SQ, True))
+        a.conf("direct").symlink_to(a.Q / ".unrelated")
         with self.assertRaises(SystemExit):
             a.guard(a.SQ, True)
         self.assertFalse((a.Q / a.MARK).exists())
@@ -141,9 +128,7 @@ class Test(unittest.TestCase):
             self.assertFalse((a.Q / a.MARK).exists())
             a.install(a.SQ, tmp)
             self.assertEqual(exe.read_bytes(), b'new')
-            snap = next(a.D.glob('adopt-*'))
-            self.assertEqual((snap / exe.relative_to('/')).read_bytes(), b'old')
-            self.assertEqual((snap / svc.relative_to('/')).read_text(), a.MANAGED)
+            self.assertFalse(list(a.D.glob('adopt-*')))
 
     def test_all_twice(self):
         a = self.a
@@ -207,6 +192,80 @@ class Test(unittest.TestCase):
             self.assertEqual(wait.call_count, 2)
             self.assertEqual(a.mode(), "direct")
             self.assertEqual(binary.read_text(), "previous")
+
+    def test_latest_release_metadata(self):
+        a = self.a
+        payload = {"tag_name": "v0.4.16", "assets": [{"name": a.ASSET, "digest": "sha256:" + "a" * 64}]}
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, n=-1): return json.dumps(payload).encode()
+        with patch.object(a.urllib.request, "build_opener") as bo:
+            bo.return_value.open.return_value = Response()
+            self.assertEqual(a.latest_shadowquic(), ("0.4.16", "a" * 64))
+            args, kwargs = bo.return_value.open.call_args
+            self.assertEqual(args[0].full_url, "https://api.github.com/repos/spongebob888/shadowquic/releases/latest")
+
+    def test_update_check_reports_latest(self):
+        a = self.a
+        (a.B / a.SQ).write_text("fixture")
+        with patch.object(a, "latest_shadowquic", return_value=("0.4.16", "a" * 64)), \
+             patch.object(a, "current_shadowquic", return_value="0.4.15"):
+            from contextlib import redirect_stdout
+            import io
+            output = io.StringIO()
+            with redirect_stdout(output):
+                a.main("switch", "check-update")
+            self.assertIn("0.4.16", output.getvalue())
+            self.assertIn("有可用更新", output.getvalue())
+
+    def test_update_when_not_installed_and_invalid_metadata(self):
+        a = self.a
+        from contextlib import redirect_stdout
+        import io
+        output = io.StringIO()
+        with patch.object(a, "latest_shadowquic", return_value=("0.4.16", "a" * 64)), \
+             patch.object(a, "current_shadowquic", return_value=None), redirect_stdout(output):
+            a.main("switch", "check-update")
+        self.assertIn("尚未安装", output.getvalue())
+        self.assertIn("0.4.16", output.getvalue())
+        for payload in (
+            [1, 2],
+            {"tag_name": "v0.4.14", "assets": [{"name": a.ASSET, "digest": "sha256:" + "a" * 64}]},
+            {"tag_name": "v0.4.16", "assets": "bad"},
+            {"tag_name": "v0.4.16", "assets": [{"name": a.ASSET, "digest": "md5:abc"}]},
+        ):
+            class R:
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self, n=-1): return json.dumps(payload).encode()
+            with patch.object(a.urllib.request, "build_opener") as bo:
+                bo.return_value.open.return_value = R()
+                with self.assertRaises(SystemExit) as err:
+                    a.latest_shadowquic()
+                self.assertEqual(err.exception.code, 5)
+        handler = a._HttpsOnlyRedirect()
+        with self.assertRaises(a.urllib.error.URLError):
+            handler.redirect_request(None, None, 302, "Found", {}, "http://evil.example/x")
+
+    def test_update_confirm_and_cancel(self):
+        a = self.a
+        with patch.object(a, "latest_shadowquic", return_value=("0.4.16", "b" * 64)), \
+             patch.object(a, "current_shadowquic", return_value="0.4.15"), \
+             patch("builtins.input", return_value="n"), \
+             patch.object(a, "prepare") as prep:
+            a.update_shadowquic()
+            prep.assert_not_called()
+            self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
+        with patch.object(a, "latest_shadowquic", return_value=("0.4.16", "b" * 64)), \
+             patch.object(a, "current_shadowquic", return_value="0.4.15"), \
+             patch("builtins.input", return_value="y"), \
+             patch.object(a, "prepare", return_value=({}, False)) as prep, \
+             patch.object(a, "check_space"), patch.object(a, "install") as inst:
+            a.update_shadowquic()
+            prep.assert_called_once()
+            inst.assert_called_once()
+            self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
 
     def test_hash(self):
         a = self.a
@@ -442,15 +501,8 @@ class Test(unittest.TestCase):
                 a.transact(a.SQ, a.update("level", "warn"))
         self.assertEqual(len(list((a.D / "config").glob("shadowquic-*"))), 3)
 
-    def test_invalid_migration(self):
-        a = self.a
-        (a.W / "reg.json").write_text("{}")
-        (a.B / "warp").write_bytes(b"other")
-        with patch.object(a, "run") as r:
-            with self.assertRaises(SystemExit):
-                a.migrate()
-            r.assert_not_called()
-        self.assertFalse((a.W / a.MARK).exists())
+    def test_migration_entrypoint_removed(self):
+        self.assertNotIn("migrate-warp", source)
 
     def test_build(self):
         subprocess.run([sys.executable, script.parent / 'build.py', '--check'], check=True)

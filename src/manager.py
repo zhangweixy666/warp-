@@ -1,6 +1,7 @@
 # Managed Alpine deployment. Invoked by the bootstrap and installed commands.
 import copy, fcntl, getpass, hashlib, json, os, re, secrets, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
+import urllib.request, urllib.error, urllib.parse
 import yaml
 
 B = Path("/usr/local/bin")
@@ -94,6 +95,79 @@ def fetch(url, target, expected):
         timeout=380,
     )
     require(digest(target) == expected, "SHA-256 不匹配: " + target.name, 5)
+
+
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise urllib.error.URLError("拒绝非 HTTPS 重定向")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def latest_shadowquic():
+    """Read latest supported release and GitHub asset digest over HTTPS only."""
+    url = "https://api.github.com/repos/spongebob888/shadowquic/releases/latest"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "warp-alpine"})
+    try:
+        opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+        with opener.open(req, timeout=20) as response:
+            raw = response.read(4 * 1024 * 1024 + 1)
+        require(len(raw) <= 4 * 1024 * 1024, "上游响应过大", 5)
+        data = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        require(False, "无法查询 ShadowQuic 最新版: " + str(exc), 5)
+    require(isinstance(data, dict), "上游返回格式异常", 5)
+    tag = str(data.get("tag_name", "")).removeprefix("v")
+    assets = data.get("assets")
+    asset = next((item for item in assets if isinstance(item, dict) and item.get("name") == ASSET), None) if isinstance(assets, list) else None
+    require(
+        re.fullmatch(r"0\.4\.\d+", tag) and int(tag.split(".")[-1]) >= 15 and asset is not None,
+        "最新版不是兼容的 0.4.15+ x86_64 musl 版本",
+        5,
+    )
+    sha = str(asset.get("digest", ""))
+    require(re.fullmatch(r"sha256:[a-f0-9]{64}", sha), "上游未提供可信 SHA-256", 5)
+    return tag, sha.removeprefix("sha256:")
+
+
+def current_shadowquic():
+    exe = B / SQ
+    if not exe.is_file() or not os.access(exe, os.X_OK):
+        return None
+    r = run(exe, "-V", check=False, capture_output=True, timeout=15)
+    parts = (r.stdout or "").split()
+    return parts[-1] if r.returncode == 0 and parts else None
+
+
+def update_shadowquic():
+    tag, sha = latest_shadowquic()
+    current = current_shadowquic()
+    print("当前版本:", current or "未安装")
+    print("ShadowQuic 最新版:", tag)
+    if current == tag:
+        print("已经是最新版")
+        return
+    if input("确认下载并更新？输入 y 继续: ").strip().lower() != "y":
+        print("已取消")
+        return
+    os.environ["SHADOWQUIC_VERSION"] = tag
+    os.environ["SHADOWQUIC_SHA256"] = sha
+    try:
+        with tempfile.TemporaryDirectory(dir=D) as tmp:
+            plan = prepare(SQ, Path(tmp), False)
+            check_space({SQ: plan})
+            install(SQ, Path(tmp), plan, None)
+    finally:
+        os.environ.pop("SHADOWQUIC_VERSION", None)
+        os.environ.pop("SHADOWQUIC_SHA256", None)
+
+
+def check_shadowquic_update():
+    tag, _ = latest_shadowquic()
+    current = current_shadowquic()
+    print("当前版本:", current or "未安装")
+    print("最新版:", tag)
+    print("状态:", "已是最新版" if current == tag else ("有可用更新" if current else "尚未安装，可用 u 一键安装最新版"))
 
 
 def release(service):
@@ -359,58 +433,9 @@ def guard(s, install=False):
     data = [Q / "last-mode", *(conf(m) for m in MODES)] if s == SQ else [W / "reg.json", W / "warp.log"]
     for p in [mark, exe, *others, *data]:
         require(not p.is_symlink() and (not p.exists() or p.is_file()), f"拒绝链接或非常规文件 {p}", 6)
-    managed = mark.is_file()
-    if not managed:
-        require(install, f"{s} 缺少归属标记，请运行安装器", 6)
-        allowed = {p.name for p in data}
-        for item in root.iterdir() if root.exists() else ():
-            ok = item.name in allowed or any(
-                re.fullmatch(re.escape(n) + r'\.(?:save|bak|old)(?:[._-]?[0-9][0-9._-]*)?', item.name)
-                for n in allowed
-            )
-            require(not item.is_symlink() and item.is_file(), "含链接或非常规文件 " + str(item), 6)
-            require(ok, f"含未知文件 {item}，保留原状", 6)
-    if install:
-        _, desired, _ = release(s)
-        if exe.exists():
-            actual = digest(exe)
-            trusted = {WARP_SHA} if s == WG else {SQ_SHA, SQ_OLD, desired}
-            require(actual in trusted, f"{exe} 未知 SHA-256 {actual}，未执行或替换；请核实来源", 6)
-    for p in others:
-        if not p.exists():
-            continue
-        if p in generated and p.read_bytes() == generated[p][0].encode():
-            continue
-        if p.name in LEGACY and digest(p) == LEGACY[p.name]:
-            continue
-        txt = p.read_text(errors="replace")
-        if p == manager:
-            ok = txt.startswith("# Managed Alpine deployment.") and ('MANAGED = "' + MANAGED + '"') in txt
-        else:
-            ok = MANAGED in txt.splitlines()[:3]
-        require(ok, f"{p} 不属于本项目，拒绝接管", 6)
-    return not managed and (root.exists() or any(p.exists() for p in [exe, *others]))
-
-
-def snapshot_legacy(s):
-    # Preserve distinct paths even when bin, service and config have the same basename.
-    root, program, commands = module_files(s)
-    names = [program, *commands] + (['warp-keepalive.sh'] if s == WG else [])
-    saved = Path(tempfile.mkdtemp(prefix="adopt-" + s + "-", dir=D))
-    files = [*service(s), B / ("warp-alpine-" + s + ".py"), *(B / n for n in names)]
-    if root.exists():
-        files.extend(root.iterdir())
-    for p in files:
-        if not p.exists():
-            continue
-        if p.is_symlink() or not p.is_file():
-            require(False, f"备份跳过非常规文件 {p}", 6)
-            continue
-        copy = saved / p.relative_to('/')
-        copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p, copy)
-        require(digest(p) == digest(copy), f"备份校验失败 {p}", 5)
-    print("旧版备份:", saved)
+    # Current-version overwrite policy: keep path-type safety checks above, but do not
+    # require ownership markers or whitelist historic binary hashes.
+    return False
 
 
 def snapshot(s, changes, enable):
@@ -436,8 +461,6 @@ def snapshot(s, changes, enable):
 
 def backup(s, changes, enable):
     try:
-        if guard(s, enable):
-            snapshot_legacy(s)
         return snapshot(s, changes, enable)
     except OSError as e:
         require(False, f'{s} 备份失败，未停止服务: {e}', 8)
@@ -574,13 +597,15 @@ def wrapper(s, action):
 def prepare(s, tmp, reset=False):
     root, _, commands = module_files(s)
     guard(s, True)
-    if s == WG and (B / "warp-keepalive.sh").exists():
-        cron = run("crontab", "-l", capture_output=True, check=False)
-        require(cron.returncode == 0 or "no crontab" in cron.stderr.lower() or "no such file" in cron.stderr.lower(),
-             "无法核对旧版 crontab", 6)
-        legacy = any("warp-keepalive.sh" in line and not line.lstrip().startswith("#")
-                     for line in cron.stdout.splitlines())
-        require(not legacy, "检测到旧版 cron 保活，请先按 README 执行 migrate-warp", 6)
+    if s == WG and (B / "warp-keepalive.sh").is_file():
+        result = run("crontab", "-l", capture_output=True, check=False)
+        require(result.returncode == 0 or "no crontab" in result.stderr.lower() or "no such file" in result.stderr.lower(),
+                "无法读取 root crontab，无法安全移除旧保活任务", 6)
+        lines = [line for line in result.stdout.splitlines()
+                 if "warp-keepalive.sh" not in line or line.lstrip().startswith("#")]
+        if lines != result.stdout.splitlines():
+            run("crontab", "-", input="\n".join(lines) + ("\n" if lines else ""))
+            print("已移除旧 warp-keepalive.sh 的 crontab 行")
     port = 1080 if s == WG else 1443
     active_port = port
     if s == SQ:
@@ -696,6 +721,8 @@ def menu(panel=False):
         "9": ["switch-quic", "health"],
         "p": ["switch-quic", "profile"],
         "l": ["switch-quic", "level"],
+        "v": ["switch-quic", "check-update"],
+        "u": ["switch-quic", "update"],
     }
     if panel:
         opts.update(
@@ -707,11 +734,15 @@ def menu(panel=False):
             }
         )
     while True:
-        print(
-            "1 直连 | 2 SOCKS | 3 重启 | 4 停止 | 5 日志 | 6 编辑当前配置 | 7 统一改密\n8 混合(TCP WARP / UDP VPS) | 9 健康 | p 档位 | l 日志等级 | 0 退出"
-        )
+        for line in (
+            "1 直连", "2 SOCKS", "3 重启", "4 停止", "5 日志", "6 编辑当前配置",
+            "7 统一改密", "8 混合（TCP WARP / UDP VPS）", "9 健康", "p 档位",
+            "l 日志等级", "v 检查 ShadowQuic 最新版", "u 一键更新 ShadowQuic", "0 退出"
+        ):
+            print(line)
         if panel:
-            print("w WARP 健康 | r WARP 重启 | a/b sing-box 接入/断开 WARP")
+            for line in ("w WARP 健康", "r WARP 重启", "a sing-box 接入 WARP", "b sing-box 断开 WARP"):
+                print(line)
         k = input("> ").strip()
         if k == "0":
             return
@@ -730,6 +761,12 @@ def manage(s, args):
     cmd = args[0] if args else "status"
     if cmd in ("status", "st", "health"):
         return status(s, cmd == "health")
+    if s == SQ and cmd in ("check-update", "update"):
+        # main() already holds the exclusive D/lock for this invocation.
+        guard(s)
+        if cmd == "check-update":
+            return check_shadowquic_update()
+        return update_shadowquic()
     guard(s)
     if cmd == "log":
         return run(
@@ -783,67 +820,11 @@ def manage(s, args):
     else:
         require(
             False,
-            "switch-quic direct|socks|hybrid|start|stop|restart|status|log|health|passwd|credentials|profile|level|edit",
+            "switch-quic direct|socks|hybrid|start|stop|restart|status|log|health|passwd|credentials|profile|level|edit|check-update|update",
             2,
         )
     return transact(s, update(cmd, value))
 
-
-def migrate():
-    # One explicit migration, only from the exact e73d870 cron installation.
-    expected = {
-        "warp": WARP_SHA,
-        "warp-keepalive.sh": "c93e3db93b8bee7a77ab528125c05faeb5adabda6d6d8d116f1e04205d88b2d0",
-        "warpctl": "640797bbc2fe11eadd961db6816c6fb8fc08f5ba0bf3939aadeaf42bf6cb1521",
-        "warp-manager": "414250ca668308ea589e97b2b28aa11c0bf5ff462168a61514a02e95f5128453",
-    }
-    require(
-        not (I / WG).exists()
-        and not (W / MARK).exists()
-        and not W.is_symlink()
-        and (W / "reg.json").is_file(),
-        "仅适用原版 cron WARP",
-        6,
-    )
-    for name, sha in expected.items():
-        path = B / name
-        require(
-            path.is_file() and not path.is_symlink() and digest(path) == sha,
-            "旧文件不匹配 " + name,
-            6,
-        )
-    entry = "* * * * * /usr/local/bin/warp-keepalive.sh >/dev/null 2>&1"
-    old = run("crontab", "-l", capture_output=True).stdout
-    require(old.splitlines().count(entry) == 1, "未找到唯一原版 cron 条目", 6)
-    saved = D / ("legacy-" + str(time.time_ns()))
-    saved.mkdir(mode=0o700)
-    for name in expected:
-        shutil.copy2(B / name, saved / name)
-        require(digest(saved / name) == expected[name], "迁移备份校验失败", 5)
-    atomic(saved / "crontab", old)
-    # Require a maintenance stop by the owner; never kill an unclaimed process.
-    require(
-        not out("ss", "-H", "-ltn", "sport", "=", ":1080"),
-        "请先在维护窗口停止原版 WARP，再立即重试",
-        6,
-    )
-    new = "".join(line for line in old.splitlines(True) if line.rstrip("\n") != entry)
-    run("crontab", "-", input=new)
-    try:
-        require(
-            not out("ss", "-H", "-ltn", "sport", "=", ":1080"),
-            "旧版 WARP 已自动恢复，请重新安排维护",
-            6,
-        )
-        atomic(W / MARK, MANAGED + "\n")
-        with tempfile.TemporaryDirectory(dir=D) as tmp:
-            install(WG, Path(tmp))
-    except BaseException:
-        (W / MARK).unlink(missing_ok=True)
-        run("crontab", "-", input=old)
-        raise
-    (B / "warp-keepalive.sh").unlink(missing_ok=True)
-    print("已迁移，旧文件备份：", saved)
 
 
 def check_space(plans):
@@ -864,6 +845,7 @@ def check_space(plans):
         require(shutil.disk_usage(p).free >= needed, f'空间不足: {p} 预估需 {needed} 字节', 8)
 
 
+
 def main(action, *args):
     require(os.geteuid() == 0, "需要 root")
     os.umask(0o077)
@@ -880,8 +862,6 @@ def main(action, *args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             require(False, '已有管理任务执行中，请稍后重试', 7)
-        if action == "migrate-warp":
-            return migrate()
         if action in ("switch", "warpctl"):
             return manage(SQ if action == "switch" else WG, args)
         if action in ("remove", "uninstall"):
