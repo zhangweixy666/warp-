@@ -67,6 +67,15 @@ trap 'exit 1' INT TERM HUP
 cat > "$TMPDIR/manager.py" <<'WARP_PY'
 @@manager@@
 WARP_PY
+if [ "$ACTION" != remove ] && [ "$ACTION" != uninstall ] && command -v crontab >/dev/null 2>&1; then
+    if crontab -l > "$TMPDIR/crontab.old" 2>/dev/null; then
+        awk '/^[[:space:]]*#/ || !/warp-keepalive\.sh/' "$TMPDIR/crontab.old" > "$TMPDIR/crontab.new"
+        if ! cmp -s "$TMPDIR/crontab.old" "$TMPDIR/crontab.new"; then
+            crontab "$TMPDIR/crontab.new" || { echo "[错误] 无法清理旧版 warp-keepalive.sh 的 crontab 行" >&2; exit 6; }
+            echo "[✓] 已移除旧版 warp-keepalive.sh 的 crontab 残留任务"
+        fi
+    fi
+fi
 python3 -I "$TMPDIR/manager.py" "$ACTION"
 case "$ACTION" in remove|uninstall) exit 0;; esac
 setup_sb_switches() {

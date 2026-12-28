@@ -250,6 +250,12 @@ class Test(unittest.TestCase):
 
     def test_update_confirm_and_cancel(self):
         a = self.a
+        with patch.dict(os.environ, {}, clear=False) as env:
+            env.pop("SHADOWQUIC_VERSION", None)
+            env.pop("SHADOWQUIC_SHA256", None)
+            self._run_update_confirm_and_cancel(a)
+
+    def _run_update_confirm_and_cancel(self, a):
         with patch.object(a, "latest_shadowquic", return_value=("0.4.16", "b" * 64)), \
              patch.object(a, "current_shadowquic", return_value="0.4.15"), \
              patch("builtins.input", return_value="n"), \
@@ -266,6 +272,81 @@ class Test(unittest.TestCase):
             prep.assert_called_once()
             inst.assert_called_once()
             self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
+
+    def test_overwrite_never_downgrades_and_auto_updates(self):
+        import contextlib, io
+        a = self.a
+        self.put(a.configs())
+        (a.Q / "last-mode").write_text("direct\n")
+        self.put(a.service(a.SQ))
+        (a.B / a.SQ).write_bytes(b'existing')
+        with patch.dict(os.environ, {}, clear=False) as env, \
+             patch.object(a, "rc", return_value=True), \
+             patch.object(a, "out", side_effect=lambda *args: "shadowquic " + os.environ.get("SHADOWQUIC_VERSION", "0.4.15") if "-V" in args else ""):
+            env.pop("SHADOWQUIC_VERSION", None)
+            env.pop("SHADOWQUIC_SHA256", None)
+
+            # 1) Local newer than upstream (0.4.16 vs 0.4.16): keep local, no download
+            with patch.object(a, "current_shadowquic", return_value="0.4.16"), \
+                 patch.object(a, "latest_shadowquic", return_value=("0.4.16", "c" * 64)), \
+                 patch.object(a, "fetch") as f:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    changes = a.prepare(a.SQ, self.root)[0]
+                self.assertNotIn(a.B / a.SQ, changes)
+                f.assert_not_called()
+
+            # 2) Local older than upstream (0.4.15 -> 0.4.16): auto update with digest
+            def fake_fetch(url, target, sha):
+                self.assertIn("v0.4.16", url)
+                self.assertEqual(sha, "d" * 64)
+                target.write_bytes(b'new-016')
+            with patch.object(a, "current_shadowquic", return_value="0.4.15"), \
+                 patch.object(a, "latest_shadowquic", return_value=("0.4.16", "d" * 64)), \
+                 patch.object(a, "fetch", side_effect=fake_fetch):
+                env.pop("SHADOWQUIC_VERSION", None)
+                env.pop("SHADOWQUIC_SHA256", None)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    changes = a.prepare(a.SQ, self.root)[0]
+                self.assertIn(a.B / a.SQ, changes)
+
+            # 3) API failure with working local binary: keep local, do not fail install
+            with patch.object(a, "current_shadowquic", return_value="0.4.16"), \
+                 patch.object(a, "latest_shadowquic", side_effect=SystemExit(5)), \
+                 patch.object(a, "fetch") as f:
+                env.pop("SHADOWQUIC_VERSION", None)
+                env.pop("SHADOWQUIC_SHA256", None)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    changes = a.prepare(a.SQ, self.root)[0]
+                self.assertNotIn(a.B / a.SQ, changes)
+                f.assert_not_called()
+
+            # 4) Explicit version still honored (intentional rollback supported)
+            with patch.object(a, "fetch") as f:
+                f.side_effect = lambda u, p, h: p.write_bytes(b'rollback-015')
+                env["SHADOWQUIC_VERSION"] = "0.4.15"
+                env["SHADOWQUIC_SHA256"] = "e" * 64
+                with contextlib.redirect_stdout(io.StringIO()):
+                    changes = a.prepare(a.SQ, self.root)[0]
+                self.assertIn(a.B / a.SQ, changes)
+
+    def test_legacy_cron_cleanup_shell(self):
+        script_text = script.read_text()
+        self.assertIn("awk '/^[[:space:]]*#/ || !/warp-keepalive", script_text)
+        cron = self.root / "cron.txt"
+        cron.write_text(
+            "# comment warp-keepalive.sh must stay\n"
+            "0 * * * * /usr/bin/true\n"
+            "* * * * * /bin/sh /usr/local/bin/warp-keepalive.sh\n"
+            "  # indented warp-keepalive.sh comment\n"
+        )
+        import re as _re
+        m = _re.search('awk ' + chr(39) + '([^' + chr(39) + ']+)' + chr(39), script_text)
+        self.assertIsNotNone(m)
+        r = subprocess.run(["awk", m.group(1), str(cron)], capture_output=True, text=True, check=True)
+        self.assertNotIn("/bin/sh /usr/local/bin", r.stdout)
+        self.assertIn("# comment warp-keepalive.sh must stay", r.stdout)
+        self.assertIn("  # indented warp-keepalive.sh comment", r.stdout)
+        self.assertIn("/usr/bin/true", r.stdout)
 
     def test_hash(self):
         a = self.a

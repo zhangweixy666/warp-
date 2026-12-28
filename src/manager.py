@@ -139,6 +139,48 @@ def current_shadowquic():
     return parts[-1] if r.returncode == 0 and parts else None
 
 
+def ver_tuple(tag):
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(tag or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def keep_installed_sq(installed):
+    os.environ["SHADOWQUIC_VERSION"] = installed
+    os.environ.pop("SHADOWQUIC_SHA256", None)
+    return {}
+
+
+def sq_binary_plan(s, tmp, reset):
+    if s != SQ:
+        return binary(s, tmp, reset)
+    explicit = bool(os.getenv("SHADOWQUIC_VERSION") or os.getenv("SHADOWQUIC_SHA256") or reset or os.getenv("SHADOWQUIC_FORCE") == "1")
+    if explicit:
+        tag = os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v")
+        os.environ["SHADOWQUIC_VERSION"] = tag
+        return binary(s, tmp, reset)
+    installed = current_shadowquic()
+    if installed is None:
+        tag = os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v")
+        os.environ["SHADOWQUIC_VERSION"] = tag
+        return binary(s, tmp, reset)
+    try:
+        tag, sha = latest_shadowquic()
+    except SystemExit:
+        if ver_tuple(installed):
+            print(f"提示：暂时无法查询上游最新版，保留当前已安装的 ShadowQuic {installed}")
+            return keep_installed_sq(installed)
+        raise
+    iv, lv = ver_tuple(installed), ver_tuple(tag)
+    if iv is not None and iv >= lv:
+        if iv > lv:
+            print(f"当前 ShadowQuic {installed} 高于上游最新版 {tag}，保留当前版本不降级")
+        return keep_installed_sq(installed)
+    print(f"日常覆盖更新：ShadowQuic {installed} -> {tag}")
+    os.environ["SHADOWQUIC_VERSION"] = tag
+    os.environ["SHADOWQUIC_SHA256"] = sha
+    return binary(s, tmp, False)
+
+
 def update_shadowquic():
     tag, sha = latest_shadowquic()
     current = current_shadowquic()
@@ -597,15 +639,6 @@ def wrapper(s, action):
 def prepare(s, tmp, reset=False):
     root, _, commands = module_files(s)
     guard(s, True)
-    if s == WG and (B / "warp-keepalive.sh").is_file():
-        result = run("crontab", "-l", capture_output=True, check=False)
-        require(result.returncode == 0 or "no crontab" in result.stderr.lower() or "no such file" in result.stderr.lower(),
-                "无法读取 root crontab，无法安全移除旧保活任务", 6)
-        lines = [line for line in result.stdout.splitlines()
-                 if "warp-keepalive.sh" not in line or line.lstrip().startswith("#")]
-        if lines != result.stdout.splitlines():
-            run("crontab", "-", input="\n".join(lines) + ("\n" if lines else ""))
-            print("已移除旧 warp-keepalive.sh 的 crontab 行")
     port = 1080 if s == WG else 1443
     active_port = port
     if s == SQ:
@@ -619,7 +652,7 @@ def prepare(s, tmp, reset=False):
         probe = "-lun" if s == SQ else "-ltn"
         require(not out("ss", "-H", probe, "sport", "=", ":" + str(port)),
                 f"{s} 端口 {port} 被非本服务进程占用，请确认并正常停止原进程后重试", 4)
-    changes = binary(s, tmp, reset)
+    changes = sq_binary_plan(s, tmp, reset)
     changes.update(service(s))
     changes[root / MARK] = (MANAGED + "\n", 0o600)
     changes[B / ("warp-alpine-" + s + ".py")] = (Path(__file__), 0o700)

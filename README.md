@@ -23,7 +23,7 @@
 **Alpine Linux x86_64 / AMD64，已运行 OpenRC，使用 root 登录。** 需要可访问 APK 源、GitHub Releases 和 WARP 注册服务。已有版本直接运行同一命令覆盖所选模块；下载仍校验 SHA-256。升级会重启服务，先保留独立 SSH 连接。
 
 ```sh
-(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "8326f334393b478845d7b7f4b2b3c8c7d9694d36e0831c0d2263aaca782bc16e  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
+(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "358124b407ff9e5ea495ebe4a4e73462b588f93b73846e3ad15e2352647debca  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
 ```
 
 这一行先下载到临时文件，校验本版 SHA-256 和 Shell 语法，再保存为 `/root/install-warp-alpine.sh` 并运行。仅装 ShadowQuic 或 WARP：把末尾 `all` 换成 `quic` 或 `warp`，**只执行一次**。若校验失败，刷新本页后重试，不要跳过校验。更多说明见 [下载排错](OFFLINE-DOWNLOAD.md)。
@@ -52,7 +52,7 @@ switch-quic credentials
 
 安装器自动安装 Python 3、PyYAML、OpenRC、iproute2、procps、logrotate 等依赖。Python 用于安装和管理，不常驻转发。小内存机器请预留安装与启动时的峰值空间。服务由 OpenRC supervise-daemon 管理。
 
-> 已有旧版服务时直接按上方命令覆盖安装；下载仍校验 SHA-256。旧版迁移与整套旧版备份流程已移除，更新会重启所选服务。
+> 已有旧版服务时直接按上方命令覆盖安装；下载仍校验 SHA-256。旧版迁移与整套旧版备份流程已移除，更新会重启所选服务。普通覆盖会自动清理旧版 `warp-keepalive.sh` 的残留 cron 行；已安装的 ShadowQuic 若已是最新版或更新，保留当前版本不降级。
 
 <a id="force"></a>
 ## 按模块重装
@@ -197,7 +197,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io/ip   # 能回 IP 就是�
 <a id="rollback"></a>
 ## 版本与回滚
 
-- 默认安装固定 [ShadowQUIC 0.4.15](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) x86_64 musl 和 [warp v1](https://github.com/zhangweixy666/warp-/releases/tag/v1)，对照脚本内置 SHA-256。菜单 `v` 可检查上游最新版，`u` 可确认后更新（仅接受上游提供 SHA-256 的兼容版）；其他不低于 0.4.15 的 0.4.x 必须同时指定 `SHADOWQUIC_VERSION` 与可信的 `SHADOWQUIC_SHA256`。`SHADOWQUIC_FORCE=1` 强制重新下载。重装定制版本要再次指定目标版本和 SHA-256；未知摘要不会被自动降级。
+- 全新安装默认固定 [ShadowQUIC 0.4.15](https://github.com/spongebob888/shadowquic/releases/tag/v0.4.15) x86_64 musl 和 [warp v1](https://github.com/zhangweixy666/warp-/releases/tag/v1)，对照脚本内置 SHA-256。已有安装执行普通覆盖时，ShadowQuic 会自动升级到上游最新版；若本机版本不低于上游最新版或暂时无法查询上游，则保留当前版本不降级；显式指定 `SHADOWQUIC_VERSION` 才按指定版本安装（含回退）。菜单 `v` 可检查上游最新版，`u` 可确认后更新（仅接受上游提供 SHA-256 的兼容版）；其他不低于 0.4.15 的 0.4.x 必须同时指定 `SHADOWQUIC_VERSION` 与可信的 `SHADOWQUIC_SHA256`。`SHADOWQUIC_FORCE=1` 强制重新下载。重装定制版本要再次指定目标版本和 SHA-256；未知摘要不会被自动降级。
 - 配置或升级按服务独立提交。备份目录 `/var/lib/warp-alpine/{config,upgrade}/`，每类每服务成功后保留最近 3 组。`index.json` 映射原路径到备份编号，null 表示此前不存在。备份含敏感信息，仅限 root。
 - 启动失败时尝试恢复改动文件、模式和旧运行状态；回滚失败按提示检查备份。**不是整机事务**：`all` 中 WARP 成功后，ShadowQUIC 失败不会撤回 WARP；系统包、外部注册和可选 sing-box 不在回滚范围内。
 - `health` 分别报告本机监听和适用时的外部 HTTPS 请求；外部失败仍返回非零，并不单独证明本机进程异常。检查结果不保证客户端握手或公网可达。
