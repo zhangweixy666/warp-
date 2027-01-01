@@ -30,29 +30,39 @@
 
 <sub>下载安装器并校验官方 SHA-256 后执行 all：全新安装，或已有服务普通覆盖（自动升级 ShadowQuic 到上游最新版、不降级，保留现有配置）。</sub>
 
-### 2. 只安装 / 覆盖更新 ShadowQuic（不动 WARP）
+### 2. 先更新本地安装器（老机器必做的一步）
+
+> ⚠️ **为什么要先跑这一步**：`sh ./install-warp-alpine.sh quic` 用的是 **VPS `/root` 里存好的本地安装器**，管理命令（如 `switch-quic fec`）也是跟着安装器走的。如果本地安装器还是旧版，直接跑 `quic` 会把新版管理脚本**覆盖回旧版**，出现「程序是 0.5.2，但 `switch-quic fec on` 报参数错误」的情况。
 
 ```sh
-cd /root && sh ./install-warp-alpine.sh quic
+cd /root && f=$(mktemp ./warp.XXXXXX) && trap 'rm -f "$f"' EXIT; curl -fsSL --retry 3 -o "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh && sh -n "$f" && mv -f "$f" install-warp-alpine.sh
 ```
 
-<sub>仅处理 ShadowQuic 模块（全新安装默认 ShadowQuic 0.5.2 并内置 FEC；使用 /root/install-warp-alpine.sh，已由第 1 步保存到 /root）。</sub>
+<sub>从 GitHub 下载最新安装器、检查脚本语法无误后替换 /root/install-warp-alpine.sh（静默完成无报错即成功，不会重启任何服务）。</sub>
 
-### 3. 只安装 / 覆盖更新 WARP
+### 3. 只安装 / 覆盖更新 ShadowQuic（不动 WARP）
+
+```sh
+cd /root && SHADOWQUIC_VERSION=0.5.2 sh ./install-warp-alpine.sh quic
+```
+
+<sub>先做完第 2 步更新安装器，再执行本步；指定版本号可跳过 GitHub 查询（避免 403 限流），保留现有模式和密码。去掉 SHADOWQUIC_VERSION=0.5.2 则自动查询上游最新版。</sub>
+
+### 4. 只安装 / 覆盖更新 WARP
 
 ```sh
 cd /root && sh ./install-warp-alpine.sh warp
 ```
 
-<sub>仅处理 WARP 模块，SOCKS5 只监听 127.0.0.1:1080。</sub>
+<sub>仅处理 WARP 模块（建议先执行第 2 步更新本地安装器），SOCKS5 只监听 127.0.0.1:1080。</sub>
 
-### 4. 只更新管理脚本、保留当前 ShadowQuic 版本
+### 5. 只更新管理脚本、保留当前 ShadowQuic 版本
 
 ```sh
 cd /root && SHADOWQUIC_VERSION=$(/usr/local/bin/shadowquic -V | awk '{print $2}') sh ./install-warp-alpine.sh quic
 ```
 
-<sub>先执行第一节第 1 步保存最新安装器（或在已保存安装器后直接运行）；将本机当前版本写回，只同步新版管理脚本而不改变 ShadowQuic 版本。</sub>
+<sub>先做完第 2 步更新本地安装器；将本机当前版本写回，只同步新版管理脚本（解锁 fec 开关等命令）而不改变 ShadowQuic 版本，同样不查 GitHub。</sub>
 
 <a id="features"></a>
 ## 🧠 新功能与常用功能大白话说明
@@ -134,7 +144,7 @@ switch-quic update 0.4.15
 SHADOWQUIC_VERSION=0.4.15 sh /root/install-warp-alpine.sh quic
 ```
 
-<sub>通过安装器指定版本（同样支持 >=0.4.15 任意版本，SHADOWQUIC_SHA256 可不填）。</sub>
+<sub>通过安装器指定版本（同样支持 >=0.4.15 任意版本，SHADOWQUIC_SHA256 可不填；执行前建议先跑安装第 2 步更新本地安装器，0.5.2 用内置哈希不触发 GitHub 403 限流）。</sub>
 
 ### 5. 重装 ShadowQuic 并清空重生成配置（会换凭据）
 
@@ -373,6 +383,12 @@ sh /root/install-warp-alpine.sh singbox-remove
 | 3 | 配置格式或模式无效：用 `switch-quic edit` 检查 YAML |
 | 4 | 服务启动或端口监听失败：看 `switch-quic log`，确认 UDP 端口未被其他程序占用 |
 | 5 | 下载失败或 SHA-256/版本校验失败：检查网络与 GitHub 连通性，或该版本无对应 musl 包 |
+
+**遇到 `HTTP Error 403: rate limit exceeded` 是怎么回事？**
+
+- **通俗解释**：脚本去 GitHub 问「最新版号是多少」时，走的是 GitHub 的「免费咨询窗口」。不登录的情况下，同一个公网 IP **每小时只能问 60 次**；机房共享 IP 容易把额度问完，窗口就挂出「403 问太多了，下小时再来」的牌子。
+- **有影响吗**：没有。脚本已经自动保留你当前已装的版本，服务照常运行。
+- **怎么绕开**：用指定版本号的方式安装（比如 `SHADOWQUIC_VERSION=0.5.2 sh ./install-warp-alpine.sh quic` 或 `switch-quic update 0.5.2`），指定版本查不到哈希时才查一次，而内置默认版（0.5.2）和已缓存版本完全不查这个窗口。
 | 6 | 检测到符号链接或非常规文件：人工确认路径后重试 |
 | 7 | 管理锁忙：另一个安装/更新任务正在运行，稍等重试 |
 | 8 | 磁盘空间不足或备份恢复异常：检查磁盘与 `/var/lib/warp-alpine/` |
