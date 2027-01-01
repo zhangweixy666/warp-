@@ -17,9 +17,12 @@ MANAGED = "# managed: warp-alpine-v3"
 MODES = ("direct", "socks", "hybrid")
 PROFILES = {"small": (400, 1.5, 6, 8), "balanced": (500, 2, 8, 12), "fast": (1000, 4, 16, 24)}
 WARP_SHA = "32f8c988a0ea72913dd1c4222adfe3b2c9dbed93d0aa0243a5d9ec957aeae3a0"
-SQ_SHA = "394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630"
+SQ_DEFAULT = "0.5.2"
+SQ_SHA = "9424d07784f1595bf7c702b505fc6485e7c5453a62d38ea0ad3d89dc48cf97be"
 ASSET = "shadowquic-x86_64-linux-musl"
 SQ_MIN = (0, 4, 15)
+FEC_MIN = (0, 5, 0)
+SHADOWQUIC_PINS = {"0.4.15": "394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630"}
 
 
 def require(ok, msg, code=1):
@@ -158,7 +161,7 @@ def sq_release_sha_for(tag, auto=False):
     if explicit_sha:
         require(re.fullmatch("[a-f0-9]{64}", explicit_sha), "SHADOWQUIC_SHA256 格式无效", 5)
         return explicit_sha
-    return SQ_SHA if tag == "0.4.15" else sq_release_sha(tag)
+    return SQ_SHA if tag == SQ_DEFAULT else (SHADOWQUIC_PINS[tag] if tag in SHADOWQUIC_PINS else sq_release_sha(tag))
 
 
 def current_shadowquic():
@@ -186,12 +189,12 @@ def sq_binary_plan(s, tmp, reset):
         return binary(s, tmp, reset)
     explicit = bool(os.getenv("SHADOWQUIC_VERSION") or os.getenv("SHADOWQUIC_SHA256") or reset or os.getenv("SHADOWQUIC_FORCE") == "1")
     if explicit:
-        tag = norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", "0.4.15"))
+        tag = norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", SQ_DEFAULT))
         os.environ["SHADOWQUIC_VERSION"] = tag
         return binary(s, tmp, reset)
     installed = current_shadowquic()
     if installed is None:
-        tag = os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v")
+        tag = os.getenv("SHADOWQUIC_VERSION", SQ_DEFAULT).removeprefix("v")
         os.environ["SHADOWQUIC_VERSION"] = tag
         return binary(s, tmp, reset)
     try:
@@ -226,8 +229,11 @@ def update_shadowquic(target=None):
     if current == tag and os.getenv("SHADOWQUIC_FORCE") != "1":
         print("已经是该版本，无需更改；如需强制重装请设 SHADOWQUIC_FORCE=1")
         return
+    restore_fec = fec_capable(tag) and not fec_capable(current or "") and bool(_read_fec_state().get("inbound"))
     os.environ["SHADOWQUIC_VERSION"] = tag
     os.environ["SHADOWQUIC_SHA256"] = sha
+    if restore_fec:
+        os.environ["SHADOWQUIC_RESTORE_FEC"] = "1"
     try:
         with tempfile.TemporaryDirectory(dir=D) as tmp:
             plan = prepare(SQ, Path(tmp), False)
@@ -236,6 +242,7 @@ def update_shadowquic(target=None):
     finally:
         os.environ.pop("SHADOWQUIC_VERSION", None)
         os.environ.pop("SHADOWQUIC_SHA256", None)
+        os.environ.pop("SHADOWQUIC_RESTORE_FEC", None)
 
 
 def check_shadowquic_update():
@@ -254,7 +261,7 @@ def release(service):
         url = "https://github.com/zhangweixy666/warp-/releases/download/v1/warp"
     else:
         p = B / SQ
-        tag = norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", "0.4.15"))
+        tag = norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", SQ_DEFAULT))
         url = f"https://github.com/spongebob888/shadowquic/releases/download/v{tag}/{ASSET}"
         sha = sq_release_sha_for(tag)
     return p, sha, url
@@ -313,6 +320,7 @@ def fresh():
         "blackhole-threshold": 20,
         "initial-mtu": 1400,
         "min-mtu": 1280,
+        "fec": default_fec(),
     }
     profile(ib, os.getenv("SQ_PROFILE", "small"))
     return {"inbounds": [ib], "log-level": "warn"}
@@ -382,6 +390,18 @@ def configs():
     for i in MODES:
         c = copy.deepcopy(existing[i]) if i in existing else routed(base, i)
         ib = inbound(c)
+        fec_dirty = False
+        if not fec_capable(target_sq_version()) and "fec" in ib:
+            st = _read_fec_state()
+            st["inbound"] = ib.pop("fec")
+            st["mode"] = mode()
+            changes[_fec_state_path()] = (json.dumps(st) + "\n", 0o600)
+            fec_dirty = True
+        elif fec_capable(target_sq_version()) and "fec" not in ib and os.getenv("SHADOWQUIC_RESTORE_FEC") == "1":
+            st = _read_fec_state()
+            ib["fec"] = st.get("inbound") or default_fec()
+            changes[_fec_state_path()] = ("{}\n", 0o600)
+            fec_dirty = True
         if any(u.get("password") == "changeme" for u in ib["users"]):
             require(len(ib["users"]) == 1 and not ib.get("user-store") and ib["users"][0].get("username") == "user1",
                     "非标准配置含默认密码，请先修改", 3)
@@ -389,7 +409,7 @@ def configs():
                 replacement = {"username": "u" + secrets.token_hex(4), "password": secrets.token_urlsafe(24)}
             ib["users"][0].update(replacement)
             changes[conf(i)] = (encode(c), 0o600)
-        elif i not in existing:
+        elif fec_dirty or i not in existing:
             changes[conf(i)] = (encode(c), 0o600)
         elif conf(i).stat().st_mode & 0o077:
             changes[conf(i)] = (conf(i).read_bytes(), 0o600)
@@ -398,10 +418,62 @@ def configs():
     return changes
 
 
+def default_fec():
+    return {
+        "tx": {"enable": True, "adaptive": True},
+        "rx": {"enable": True, "adaptive": True},
+    }
+
+
+def fec_capable(tag):
+    vt = ver_tuple(tag)
+    return vt is not None and vt >= FEC_MIN
+
+
+def _fec_state_path():
+    return D / "fec-state.json"
+
+
+def _read_fec_state():
+    try:
+        st = json.loads(_fec_state_path().read_text())
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _state_change(st):
+    return {_fec_state_path(): (json.dumps(st) + "\n", 0o600)}
+
+
+def target_sq_version():
+    tag = os.getenv("SHADOWQUIC_VERSION")
+    if tag:
+        return tag
+    return current_shadowquic() or SQ_DEFAULT
+
+
 def update(kind, value):
+    tag = target_sq_version()
+    if kind == "fec":
+        require(value in ("on", "off"), "用法: switch-quic fec on|off", 2)
+        require(fec_capable(tag), f"当前 ShadowQuic {tag} 不支持 FEC（需 >= 0.5.0），请先升级", 2)
+    state_changes = {}
     docs = {conf(m): load(conf(m)) for m in MODES}
     for c in docs.values():
         ib = inbound(c)
+        if kind == "fec":
+            if value == "on":
+                st = _read_fec_state()
+                ib["fec"] = st.get("inbound") or ib.get("fec") or default_fec()
+                state_changes = _state_change({})
+            else:
+                if "fec" in ib:
+                    st = _read_fec_state()
+                    st["inbound"] = ib.pop("fec")
+                    st["mode"] = mode()
+                    state_changes = _state_change(st)
+            continue
         if kind == "profile":
             profile(ib, value)
         elif kind == "level":
@@ -418,7 +490,9 @@ def update(kind, value):
             ib["users"][0].update(username=name, password=password)
         else:
             raise ValueError(kind)
-    return {p: (encode(c), 0o600) for p, c in docs.items()}
+    out_changes = {p: (encode(c), 0o600) for p, c in docs.items()}
+    out_changes.update(state_changes)
+    return out_changes
 
 
 def rc(s, cmd):
@@ -566,7 +640,7 @@ def transact(s, changes, target=None, enable=False, saved=None):
         if s == SQ and enable:
             require(
                 out(B / SQ, "-V").split()[-1]
-                == norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", "0.4.15")),
+                == norm_sq_ver(target_sq_version()),
                 "版本回读不符",
                 5,
             )
@@ -785,6 +859,7 @@ def menu(panel=False):
         "l": ["switch-quic", "level"],
         "v": ["switch-quic", "check-update"],
         "u": ["switch-quic", "update"],
+        "f": ["switch-quic", "fec"],
     }
     if panel:
         opts.update(
@@ -799,7 +874,7 @@ def menu(panel=False):
         for line in (
             "1 直连", "2 SOCKS", "3 重启", "4 停止", "5 日志", "6 编辑当前配置",
             "7 统一改密", "8 混合（TCP WARP / UDP VPS）", "9 健康", "p 档位",
-            "l 日志等级", "v 检查 ShadowQuic 最新版", "u 升级/降级 ShadowQuic（填版本号）", "0 退出"
+            "l 日志等级", "f FEC 开关（on/off）", "v 检查 ShadowQuic 最新版", "u 升级/降级 ShadowQuic（填版本号）", "0 退出"
         ):
             print(line)
         if panel:
@@ -813,6 +888,8 @@ def menu(panel=False):
         cmd = opts[k][:]
         if k in ("p", "l"):
             cmd.append(input("small/balanced/fast: " if k == "p" else "warn/info/debug/error: "))
+        elif k == "f":
+            cmd.append(input("FEC on/off: "))
         elif k == "u":
             ver = input("版本号（直接回车=最新版，最低 0.4.15，如 0.5.2 或 0.4.15）: ").strip()
             if ver:
@@ -857,6 +934,9 @@ def manage(s, args):
         )
         print(check_proxy())
         return
+    if s == SQ and cmd == "fec":
+        require(len(args) == 2 and args[1] in ("on", "off"), "用法: switch-quic fec on|off", 2)
+        return transact(s, update("fec", args[1]))
     if cmd == "credentials":
         require(sys.stdout.isatty(), "仅交互终端可查看", 2)
         for user in inbound(load(conf(mode())))["users"]:
@@ -887,7 +967,7 @@ def manage(s, args):
     else:
         require(
             False,
-            "switch-quic direct|socks|hybrid|start|stop|restart|status|log|health|passwd|credentials|profile|level|edit|check-update|update [版本号]",
+            "switch-quic direct|socks|hybrid|start|stop|restart|status|log|health|passwd|credentials|profile|level|edit|check-update|update [版本号]|fec on|off",
             2,
         )
     return transact(s, update(cmd, value))

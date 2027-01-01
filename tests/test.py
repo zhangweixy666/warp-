@@ -83,7 +83,7 @@ class Test(unittest.TestCase):
         a = self.a
         (a.Q / a.MARK).unlink()
         (a.B / a.SQ).write_bytes(b'unknown')
-        with patch.object(a, "out", return_value="shadowquic 0.4.15"):
+        with patch.object(a, "out", return_value="shadowquic 0.5.2"):
             a.guard(a.WG, True)
             self.assertFalse(a.guard(a.SQ, True))
         self.assertFalse((a.W / a.MARK).exists())
@@ -119,7 +119,7 @@ class Test(unittest.TestCase):
         new = self.root / 'candidate'
         new.write_bytes(b'new')
         a.SQ_SHA = a.digest(new)
-        with patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', side_effect=[False, True, True]), patch.object(a, 'out', return_value='shadowquic 0.4.15'), patch.object(a, 'run'), patch.object(a, 'fetch', side_effect=lambda u,p,h: p.write_bytes(new.read_bytes())):
+        with patch.dict(os.environ, {"SHADOWQUIC_VERSION": "0.5.2"}), patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', side_effect=[False, True, True]), patch.object(a, 'out', side_effect=lambda *args: 'shadowquic ' + os.environ.get("SHADOWQUIC_VERSION", "0.5.2")), patch.object(a, 'run'), patch.object(a, 'fetch', side_effect=lambda u,p,h: p.write_bytes(new.read_bytes())):
             tmp = self.root / 'stage'
             tmp.mkdir()
             with self.assertRaises(SystemExit):
@@ -140,11 +140,15 @@ class Test(unittest.TestCase):
         def run(*args, **kw):
             if '-reg' in args:
                 (kw['cwd'] / 'reg.json').write_text('{"id":"fixture"}')
+            if '-V' in args:
+                return subprocess.CompletedProcess(args, 0, 'shadowquic 0.5.2\n', '')
+            return subprocess.CompletedProcess(args, 0, '', '')
         def out(*args):
-            return 'shadowquic 0.4.15' if '-V' in args else ''
-        with patch.object(a.os, 'geteuid', return_value=0), patch.dict(os.environ), patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', return_value=True), patch.object(a, 'check_proxy'), patch.object(a, 'out', side_effect=out), patch.object(a, 'run', side_effect=run), patch.object(a, 'fetch', side_effect=lambda u,p,h: p.write_bytes(b'fixture')) as fetch:
+            return 'shadowquic ' + os.environ.get("SHADOWQUIC_VERSION", "0.5.2") if '-V' in args else ''
+        with patch.object(a.os, 'geteuid', return_value=0), patch.dict(os.environ), patch.object(a, 'latest_shadowquic', return_value=("0.5.2", a.SQ_SHA)), patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', return_value=True), patch.object(a, 'check_proxy'), patch.object(a, 'out', side_effect=out), patch.object(a, 'run', side_effect=run), patch.object(a, 'fetch', side_effect=lambda u,p,h: p.write_bytes(b'fixture')) as fetch:
             a.main('all')
             before = [a.conf(m).read_bytes() for m in a.MODES]
+            os.environ.pop("SHADOWQUIC_VERSION", None)
             a.main('all')
             self.assertEqual(fetch.call_count, 2)
             self.assertEqual(before, [a.conf(m).read_bytes() for m in a.MODES])
@@ -353,7 +357,7 @@ class Test(unittest.TestCase):
 
         # Explicit version fetches matching tag release and auto digest without SHADOWQUIC_SHA256
         with patch.object(a, "sq_release_sha", return_value="d" * 64) as sr, \
-             patch.object(a, "current_shadowquic", side_effect=["0.5.2", "0.4.15"]), \
+             patch.object(a, "current_shadowquic", side_effect=["0.5.2", "0.4.15", "0.5.2"]), \
              patch.object(a, "prepare", return_value=({}, False)) as prep, \
              patch.object(a, "check_space"), patch.object(a, "install") as inst, \
              patch.dict(os.environ, {}, clear=False) as env:
@@ -362,13 +366,82 @@ class Test(unittest.TestCase):
             a.update_shadowquic("v0.4.15")
             self.assertNotIn("SHADOWQUIC_SHA256", os.environ)
             self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
-            # 0.4.15 uses pinned built-in SQ_SHA; 0.5.2 uses sq_release_sha
+            # 0.5.2 uses pinned built-in SQ_SHA; 0.4.15 also pinned, non-pinned tags call sq_release_sha
             a.update_shadowquic("0.5.2")
-            sr.assert_called_with("0.5.2")
-            self.assertEqual(prep.call_count, 2)
-            self.assertEqual(inst.call_count, 2)
+            a.update_shadowquic("0.5.3")
+            sr.assert_called_once_with("0.5.3")
+            sr.reset_mock()
+            self.assertEqual(prep.call_count, 3)
+            self.assertEqual(inst.call_count, 3)
             # After prepare/install, env must be cleaned so next run is unaffected
             self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
+
+    def test_default_version_and_fec(self):
+        a = self.a
+        with patch.dict(os.environ, {}, clear=False) as env:
+            env.pop("SHADOWQUIC_VERSION", None)
+            env.pop("SHADOWQUIC_SHA256", None)
+            self.assertEqual(a.release(a.SQ)[1], a.SQ_SHA)
+            self.assertEqual(a.norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", a.SQ_DEFAULT)), "0.5.2")
+        self.put(a.configs())
+        ib = a.inbound(a.load(a.conf("direct")))
+        self.assertEqual(ib["fec"], a.default_fec())
+        # Default fresh configs pass on >=0.5.0 without changes
+        self.assertFalse(a.configs())
+
+    def test_fec_switch_and_downgrade_strip_restore(self):
+        a = self.a
+        self.put(a.configs())
+        (a.Q / "last-mode").write_text("direct\n")
+        for m in a.MODES:
+            self.assertIn("fec", a.inbound(a.load(a.conf(m))))
+        # Turn FEC off then on
+        self.put(a.update("fec", "off"))
+        for m in a.MODES:
+            self.assertNotIn("fec", a.inbound(a.load(a.conf(m))))
+        self.assertTrue(a._read_fec_state().get("inbound"))
+        self.put(a.update("fec", "on"))
+        for m in a.MODES:
+            self.assertIn("fec", a.inbound(a.load(a.conf(m))))
+        self.assertFalse(a._read_fec_state())
+
+        # Downgrade to 0.4.15 via update_shadowquic -> fec stripped from all 3 configs
+        def fake_install_down(s, tmp, plan, saved=None):
+            self.put(plan[0])
+        with patch.object(a, "current_shadowquic", return_value="0.5.2"), \
+             patch.object(a, "sq_release_sha_for", return_value="a" * 64), \
+             patch.object(a, "sq_binary_plan", return_value={}), \
+             patch.object(a, "service", return_value={}), \
+             patch.object(a, "guard"), patch.object(a, "check_space"), \
+             patch.object(a, "out", return_value=""), patch.object(a, "rc", return_value=True), \
+             patch.object(a, "install", side_effect=fake_install_down):
+            a.update_shadowquic("0.4.15")
+        for m in a.MODES:
+            self.assertNotIn("fec", a.inbound(a.load(a.conf(m))))
+        self.assertTrue(a._read_fec_state().get("inbound"))
+
+        # Upgrade back to 0.5.2 via update_shadowquic -> saved fec restored
+        def fake_install_up(s, tmp, plan, saved=None):
+            self.put(plan[0])
+        with patch.object(a, "current_shadowquic", return_value="0.4.15"), \
+             patch.object(a, "sq_release_sha_for", return_value="b" * 64), \
+             patch.object(a, "sq_binary_plan", return_value={}), \
+             patch.object(a, "service", return_value={}), \
+             patch.object(a, "guard"), patch.object(a, "check_space"), \
+             patch.object(a, "out", return_value=""), patch.object(a, "rc", return_value=True), \
+             patch.object(a, "install", side_effect=fake_install_up):
+            a.update_shadowquic("0.5.2")
+        for m in a.MODES:
+            self.assertEqual(a.inbound(a.load(a.conf(m)))["fec"], a.default_fec())
+        self.assertFalse(a._read_fec_state())
+
+    def test_fec_rejected_on_pre_05(self):
+        a = self.a
+        self.put(a.configs())
+        with patch.object(a, "current_shadowquic", return_value="0.4.15"):
+            with self.assertRaises(SystemExit) as err:
+                a.update("fec", "on")
+            self.assertEqual(err.exception.code, 2)
 
     def test_switch_update_cli_version_arg(self):
         a = self.a
@@ -644,7 +717,7 @@ class Test(unittest.TestCase):
         (a.Q / a.MARK).unlink()
         a.Q.rmdir()
         with patch.object(a, "rc", return_value=False), patch.object(
-            a, "out", return_value="shadowquic 0.4.15"
+            a, "out", side_effect=lambda *args: "shadowquic " + os.environ.get("SHADOWQUIC_VERSION", "0.5.2")
         ), patch.object(a, "run"):
             with self.assertRaises(SystemExit):
                 a.transact(a.SQ, {**a.configs(), a.Q / a.MARK: (a.MANAGED, 384)}, enable=True)
@@ -672,7 +745,7 @@ class Test(unittest.TestCase):
             if '-reg' in args:
                 (kw['cwd'] / 'reg.json').write_text('{"id":"new"}')
         def out(*args):
-            return 'shadowquic 0.4.15' if '-V' in args else ''
+            return 'shadowquic ' + os.environ.get("SHADOWQUIC_VERSION", "0.5.2") if '-V' in args else ''
         for obj in [patch.dict(os.environ, WARP_FORCE_KEEP_REG='0'), patch.object(a.os, 'geteuid', return_value=0),
                     patch.object(a, 'rc', return_value=True), patch.object(a, 'ready', return_value=True),
                     patch.object(a, 'check_proxy'), patch.object(a, 'out', side_effect=out),

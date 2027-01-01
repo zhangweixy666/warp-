@@ -25,7 +25,7 @@
 ### 1. 完整安装 / 覆盖更新（WARP + ShadowQuic）
 
 ```sh
-(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "dbdf77e7063bc4079c3aef6c92d115ae7596bcebc457ad6f1d485cf051b3b698  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
+(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "cdf01f12df5cbcd5317d4ff1a863c72b05ae1f379d6648890b15b9b3ef73e0b2  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
 ```
 
 <sub>下载安装器并校验官方 SHA-256 后执行 all：全新安装，或已有服务普通覆盖（自动升级 ShadowQuic 到上游最新版、不降级，保留现有配置）。</sub>
@@ -36,7 +36,7 @@
 cd /root && sh ./install-warp-alpine.sh quic
 ```
 
-<sub>仅处理 ShadowQuic 模块（使用 /root/install-warp-alpine.sh，已由第 1 步保存到 /root）。</sub>
+<sub>仅处理 ShadowQuic 模块（全新安装默认 ShadowQuic 0.5.2 并内置 FEC；使用 /root/install-warp-alpine.sh，已由第 1 步保存到 /root）。</sub>
 
 ### 3. 只安装 / 覆盖更新 WARP
 
@@ -114,7 +114,7 @@ sh /root/install-warp-alpine.sh force-quic
 quic-manager
 ```
 
-<sub>打开菜单：v 检查最新版，u 输入版本号升级/降级（直接回车升级到最新版）。</sub>
+<sub>打开菜单：f 开关 FEC，v 检查最新版，u 输入版本号升级/降级（直接回车升级到最新版）。</sub>
 
 ### 2. 查看状态与模式
 
@@ -170,7 +170,21 @@ switch-quic start
 
 <sub>启动 ShadowQuic 服务。</sub>
 
-### 5. 凭据、密码、档位、日志
+### 5. FEC 前向纠错开关（ShadowQuic 0.5.0 及以上）
+
+```sh
+switch-quic fec on
+```
+
+<sub>开启 FEC（默认模板：上传/下载 tx/rx 均 enable + adaptive，参数随客户端协商）。</sub>
+
+```sh
+switch-quic fec off
+```
+
+<sub>关闭 FEC（从配置移除 fec 块，备份保留以便重开）。</sub>
+
+### 6. 凭据、密码、档位、日志
 
 ```sh
 switch-quic credentials
@@ -303,11 +317,13 @@ sh /root/install-warp-alpine.sh singbox-remove
 <a id="offline"></a>
 ## 📦 版本规则与回滚
 
-- **默认版本**：全新安装固定 `ShadowQuic 0.4.15` x86_64 musl（内置哈希）与 `warp v1`；已有安装执行普通 `quic` 覆盖时自动升级到上游最新版，若本机已不低于最新版或暂时查不到上游则保留本机版本。
+- **默认版本**：全新安装默认 `ShadowQuic 0.5.2` x86_64 musl（内置官方哈希）与 `warp v1`，配置默认带 FEC；已有安装执行普通 `quic` 覆盖时自动升级到上游最新版，若本机已不低于最新版或暂时查不到上游则保留本机版本。
+- **FEC 与版本兼容**：FEC 自 ShadowQuic `0.5.0` 起支持；`0.4.15` / `0.4.16` 会拒绝 `fec` 字段，因此降级到 `<0.5.0` 时脚本会自动把 `fec` 从配置剥离并暂存，升回 `>=0.5.0` 时自动恢复（也可随时用 `switch-quic fec on|off` 手动开关）。
 - **手动升降级**：`switch-quic update <版本号>` 最低接受 `0.4.15`、不设上限；官方 Release 有对应 `shadowquic-x86_64-linux-musl` 资产且提供官方 SHA-256 才会安装。
 - **备份位置**：每次变更前自动备份到 `/var/lib/warp-alpine/upgrade/` 或 `config/`，每类每服务保留最近 3 组。
 - **回滚保护**：下载/哈希/版本校验或启动验活失败时，自动恢复事务前的二进制、配置与运行状态。
 - **客户端配置要点**：协议 ShadowQuic（UDP），默认端口 `1443`，SNI / server-name 为 `www.bing.com`，alpn `h3`；公网/NAT 需放行或映射 **UDP** 端口。客户端二进制请到 [shadowquic releases](https://github.com/spongebob888/shadowquic/releases) 下载与服务端对应的版本。
+- **husi 客户端与 FEC**：husi 客户端选协议 `ShadowQUIC`（非 SunnyQUIC），填地址、端口 `1443`、用户名/密码、SNI `www.bing.com`、ALPN `h3`；需要 FEC 时在节点编辑页的「前向纠错（FEC）」里把「上传」和「下载」开关都打开（纠错模式选「默认」即可走协商；服务端需为 `0.5.0+` 且已 `switch-quic fec on`）。分享链接 `sq://` 不携带 FEC 参数，导入后需手动开启。
 
 <a id="exit6"></a>
 ## 🛠️ 排错速查
