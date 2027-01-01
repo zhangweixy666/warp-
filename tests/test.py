@@ -232,6 +232,7 @@ class Test(unittest.TestCase):
         for payload in (
             [1, 2],
             {"tag_name": "v0.4.14", "assets": [{"name": a.ASSET, "digest": "sha256:" + "a" * 64}]},
+            {"tag_name": "v1.0.0", "assets": "bad"},
             {"tag_name": "v0.4.16", "assets": "bad"},
             {"tag_name": "v0.4.16", "assets": [{"name": a.ASSET, "digest": "md5:abc"}]},
         ):
@@ -256,22 +257,21 @@ class Test(unittest.TestCase):
             self._run_update_confirm_and_cancel(a)
 
     def _run_update_confirm_and_cancel(self, a):
-        with patch.object(a, "latest_shadowquic", return_value=("0.4.16", "b" * 64)), \
-             patch.object(a, "current_shadowquic", return_value="0.4.15"), \
-             patch("builtins.input", return_value="n"), \
+        with patch.object(a, "latest_shadowquic", return_value=("0.5.2", "b" * 64)), \
+             patch.object(a, "current_shadowquic", return_value="0.5.2"), \
              patch.object(a, "prepare") as prep:
             a.update_shadowquic()
             prep.assert_not_called()
             self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
-        with patch.object(a, "latest_shadowquic", return_value=("0.4.16", "b" * 64)), \
+        with patch.object(a, "latest_shadowquic", return_value=("0.5.2", "b" * 64)), \
              patch.object(a, "current_shadowquic", return_value="0.4.15"), \
-             patch("builtins.input", return_value="y"), \
              patch.object(a, "prepare", return_value=({}, False)) as prep, \
              patch.object(a, "check_space"), patch.object(a, "install") as inst:
             a.update_shadowquic()
             prep.assert_called_once()
             inst.assert_called_once()
             self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
+            self.assertNotIn("SHADOWQUIC_SHA256", os.environ)
 
     def test_overwrite_never_downgrades_and_auto_updates(self):
         import contextlib, io
@@ -320,14 +320,80 @@ class Test(unittest.TestCase):
                 self.assertNotIn(a.B / a.SQ, changes)
                 f.assert_not_called()
 
-            # 4) Explicit version still honored (intentional rollback supported)
+            # 4) Explicit version >= 0.4.15 honored with auto official SHA (rollback supported)
+            env["SHADOWQUIC_VERSION"] = "0.4.15"
+            env.pop("SHADOWQUIC_SHA256", None)
             with patch.object(a, "fetch") as f:
                 f.side_effect = lambda u, p, h: p.write_bytes(b'rollback-015')
-                env["SHADOWQUIC_VERSION"] = "0.4.15"
-                env["SHADOWQUIC_SHA256"] = "e" * 64
                 with contextlib.redirect_stdout(io.StringIO()):
                     changes = a.prepare(a.SQ, self.root)[0]
                 self.assertIn(a.B / a.SQ, changes)
+
+    def test_shadowquic_version_switch_any_semver(self):
+        a = self.a
+        self.put(a.configs())
+        # norm_sq_ver accepts >=0.4.15 any series, rejects below or malformed
+        self.assertEqual(a.norm_sq_ver("v0.4.15"), "0.4.15")
+        self.assertEqual(a.norm_sq_ver("0.5.2"), "0.5.2")
+        self.assertEqual(a.norm_sq_ver("1.2.3"), "1.2.3")
+        for bad in ("0.4.14", "0.3.99", "0.4", "1.2", "abc", "v0.4.15-rc1"):
+            with self.assertRaises(SystemExit) as err:
+                a.norm_sq_ver(bad)
+            self.assertEqual(err.exception.code, 2)
+
+        # Latest supports 0.5.x / 1.x tags (no 0.4.x upper restriction)
+        payload = {"tag_name": "v0.5.2", "assets": [{"name": a.ASSET, "digest": "sha256:" + "c" * 64}]}
+        class R:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, n=-1): return json.dumps(payload).encode()
+        with patch.object(a.urllib.request, "build_opener") as bo:
+            bo.return_value.open.return_value = R()
+            self.assertEqual(a.latest_shadowquic(), ("0.5.2", "c" * 64))
+
+        # Explicit version fetches matching tag release and auto digest without SHADOWQUIC_SHA256
+        with patch.object(a, "sq_release_sha", return_value="d" * 64) as sr, \
+             patch.object(a, "current_shadowquic", side_effect=["0.5.2", "0.4.15"]), \
+             patch.object(a, "prepare", return_value=({}, False)) as prep, \
+             patch.object(a, "check_space"), patch.object(a, "install") as inst, \
+             patch.dict(os.environ, {}, clear=False) as env:
+            env.pop("SHADOWQUIC_VERSION", None)
+            env["SHADOWQUIC_SHA256"] = "f" * 64  # stale env must not override explicit version auto lookup
+            a.update_shadowquic("v0.4.15")
+            self.assertNotIn("SHADOWQUIC_SHA256", os.environ)
+            self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
+            # 0.4.15 uses pinned built-in SQ_SHA; 0.5.2 uses sq_release_sha
+            a.update_shadowquic("0.5.2")
+            sr.assert_called_with("0.5.2")
+            self.assertEqual(prep.call_count, 2)
+            self.assertEqual(inst.call_count, 2)
+            # After prepare/install, env must be cleaned so next run is unaffected
+            self.assertNotIn("SHADOWQUIC_VERSION", os.environ)
+
+    def test_switch_update_cli_version_arg(self):
+        a = self.a
+        with patch.object(a.os, "geteuid", return_value=0), patch.dict(os.environ), \
+             patch.object(a, "guard"), patch.object(a, "update_shadowquic") as upd:
+            a.main("switch", "update", "0.4.15")
+            upd.assert_called_once_with("0.4.15")
+            upd.reset_mock()
+            a.main("switch", "update")
+            upd.assert_called_once_with(None)
+            with self.assertRaises(SystemExit):
+                a.main("switch", "update", "0.4.15", "extra")
+
+    def test_quic_positional_version_env(self):
+        a = self.a
+        with patch.object(a.os, "geteuid", return_value=0), patch.dict(os.environ, {}, clear=False) as env:
+            env.pop("SHADOWQUIC_VERSION", None)
+            with patch.object(a, "guard"), patch.object(a, "prepare", return_value=({}, False)) as prep, \
+                 patch.object(a, "check_space"), patch.object(a, "install"):
+                a.main("quic", "0.5.2")
+                self.assertEqual(env.get("SHADOWQUIC_VERSION"), "0.5.2")
+                prep.assert_called_once()
+            with self.assertRaises(SystemExit) as err:
+                a.main("quic", "0.4.14")
+            self.assertEqual(err.exception.code, 2)
 
     def test_legacy_cron_cleanup_shell(self):
         script_text = script.read_text()

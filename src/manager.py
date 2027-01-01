@@ -19,6 +19,7 @@ PROFILES = {"small": (400, 1.5, 6, 8), "balanced": (500, 2, 8, 12), "fast": (100
 WARP_SHA = "32f8c988a0ea72913dd1c4222adfe3b2c9dbed93d0aa0243a5d9ec957aeae3a0"
 SQ_SHA = "394decdc83e8f681ad2a30d158383381a34341cfa58d6b165f760a1385eb3630"
 ASSET = "shadowquic-x86_64-linux-musl"
+SQ_MIN = (0, 4, 15)
 
 
 def require(ok, msg, code=1):
@@ -104,9 +105,7 @@ class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def latest_shadowquic():
-    """Read latest supported release and GitHub asset digest over HTTPS only."""
-    url = "https://api.github.com/repos/spongebob888/shadowquic/releases/latest"
+def _github_json(url):
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "warp-alpine"})
     try:
         opener = urllib.request.build_opener(_HttpsOnlyRedirect())
@@ -115,19 +114,51 @@ def latest_shadowquic():
         require(len(raw) <= 4 * 1024 * 1024, "上游响应过大", 5)
         data = json.loads(raw)
     except (OSError, ValueError) as exc:
-        require(False, "无法查询 ShadowQuic 最新版: " + str(exc), 5)
+        require(False, "无法查询 ShadowQuic 版本信息: " + str(exc), 5)
     require(isinstance(data, dict), "上游返回格式异常", 5)
-    tag = str(data.get("tag_name", "")).removeprefix("v")
+    return data
+
+
+def _release_asset_sha(data):
     assets = data.get("assets")
     asset = next((item for item in assets if isinstance(item, dict) and item.get("name") == ASSET), None) if isinstance(assets, list) else None
-    require(
-        re.fullmatch(r"0\.4\.\d+", tag) and int(tag.split(".")[-1]) >= 15 and asset is not None,
-        "最新版不是兼容的 0.4.15+ x86_64 musl 版本",
-        5,
-    )
+    require(asset is not None, "该版本缺少 " + ASSET + " 安装包", 5)
     sha = str(asset.get("digest", ""))
     require(re.fullmatch(r"sha256:[a-f0-9]{64}", sha), "上游未提供可信 SHA-256", 5)
-    return tag, sha.removeprefix("sha256:")
+    return sha.removeprefix("sha256:")
+
+
+def norm_sq_ver(value):
+    tag = str(value or "").strip()
+    if tag.startswith("v"):
+        tag = tag[1:]
+    vt = ver_tuple(tag)
+    require(vt is not None and vt >= SQ_MIN, "ShadowQuic 版本需 >= 0.4.15，格式如 0.4.15 或 0.5.2", 2)
+    return tag
+
+
+def latest_shadowquic():
+    """Read latest release (>= 0.4.15, no upper bound) and official musl digest."""
+    data = _github_json("https://api.github.com/repos/spongebob888/shadowquic/releases/latest")
+    tag = str(data.get("tag_name", "")).removeprefix("v")
+    vt = ver_tuple(tag)
+    require(vt is not None and vt >= SQ_MIN, "最新版低于最低支持版本 0.4.15 或版本格式异常", 5)
+    return tag, _release_asset_sha(data)
+
+
+def sq_release_sha(tag):
+    """Fetch official musl asset SHA-256 for an explicit version (e.g. 0.4.15, 0.5.2)."""
+    data = _github_json(f"https://api.github.com/repos/spongebob888/shadowquic/releases/tags/v{tag}")
+    require(str(data.get("tag_name", "")).removeprefix("v") == tag, "上游版本标签与请求不一致", 5)
+    return _release_asset_sha(data)
+
+
+def sq_release_sha_for(tag, auto=False):
+    explicit_sha = "" if auto else os.getenv("SHADOWQUIC_SHA256", "")
+    if explicit_sha:
+        require(re.fullmatch("[a-f0-9]{64}", explicit_sha), "SHADOWQUIC_SHA256 格式无效", 5)
+        return explicit_sha
+    return SQ_SHA if tag == "0.4.15" else sq_release_sha(tag)
 
 
 def current_shadowquic():
@@ -155,7 +186,7 @@ def sq_binary_plan(s, tmp, reset):
         return binary(s, tmp, reset)
     explicit = bool(os.getenv("SHADOWQUIC_VERSION") or os.getenv("SHADOWQUIC_SHA256") or reset or os.getenv("SHADOWQUIC_FORCE") == "1")
     if explicit:
-        tag = os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v")
+        tag = norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", "0.4.15"))
         os.environ["SHADOWQUIC_VERSION"] = tag
         return binary(s, tmp, reset)
     installed = current_shadowquic()
@@ -181,16 +212,19 @@ def sq_binary_plan(s, tmp, reset):
     return binary(s, tmp, False)
 
 
-def update_shadowquic():
-    tag, sha = latest_shadowquic()
+def update_shadowquic(target=None):
+    if target in (None, "", "latest"):
+        tag, sha = latest_shadowquic()
+    else:
+        tag = norm_sq_ver(target)
+        sha = sq_release_sha_for(tag, auto=True)
     current = current_shadowquic()
+    iv, tv = ver_tuple(current), ver_tuple(tag)
+    kind = "升级到" if (iv and tv > iv) else ("降级到" if (iv and tv < iv) else "切换/安装到")
     print("当前版本:", current or "未安装")
-    print("ShadowQuic 最新版:", tag)
-    if current == tag:
-        print("已经是最新版")
-        return
-    if input("确认下载并更新？输入 y 继续: ").strip().lower() != "y":
-        print("已取消")
+    print(f"目标版本: {tag}（{kind} {tag}，保留现有配置与凭据）")
+    if current == tag and os.getenv("SHADOWQUIC_FORCE") != "1":
+        print("已经是该版本，无需更改；如需强制重装请设 SHADOWQUIC_FORCE=1")
         return
     os.environ["SHADOWQUIC_VERSION"] = tag
     os.environ["SHADOWQUIC_SHA256"] = sha
@@ -209,7 +243,8 @@ def check_shadowquic_update():
     current = current_shadowquic()
     print("当前版本:", current or "未安装")
     print("最新版:", tag)
-    print("状态:", "已是最新版" if current == tag else ("有可用更新" if current else "尚未安装，可用 u 一键安装最新版"))
+    print("状态:", "已是最新版" if current == tag else ("有可用更新" if current else "尚未安装"))
+    print("指定版本升级/降级: switch-quic update <版本号>（最低 0.4.15，如 0.4.15、0.5.2）")
 
 
 def release(service):
@@ -219,15 +254,9 @@ def release(service):
         url = "https://github.com/zhangweixy666/warp-/releases/download/v1/warp"
     else:
         p = B / SQ
-        tag = os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v")
-        require(
-            re.fullmatch(r"0\.4\.\d+", tag) and int(tag.split(".")[-1]) >= 15,
-            "需要 0.4.15 或更新的 0.4.x",
-            2,
-        )
+        tag = norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", "0.4.15"))
         url = f"https://github.com/spongebob888/shadowquic/releases/download/v{tag}/{ASSET}"
-        sha = SQ_SHA if tag == "0.4.15" else os.getenv("SHADOWQUIC_SHA256", "")
-        require(re.fullmatch("[a-f0-9]{64}", sha), "其他版本必须指定 SHADOWQUIC_SHA256", 5)
+        sha = sq_release_sha_for(tag)
     return p, sha, url
 
 
@@ -537,7 +566,7 @@ def transact(s, changes, target=None, enable=False, saved=None):
         if s == SQ and enable:
             require(
                 out(B / SQ, "-V").split()[-1]
-                == os.getenv("SHADOWQUIC_VERSION", "0.4.15").removeprefix("v"),
+                == norm_sq_ver(os.getenv("SHADOWQUIC_VERSION", "0.4.15")),
                 "版本回读不符",
                 5,
             )
@@ -770,7 +799,7 @@ def menu(panel=False):
         for line in (
             "1 直连", "2 SOCKS", "3 重启", "4 停止", "5 日志", "6 编辑当前配置",
             "7 统一改密", "8 混合（TCP WARP / UDP VPS）", "9 健康", "p 档位",
-            "l 日志等级", "v 检查 ShadowQuic 最新版", "u 一键更新 ShadowQuic", "0 退出"
+            "l 日志等级", "v 检查 ShadowQuic 最新版", "u 升级/降级 ShadowQuic（填版本号）", "0 退出"
         ):
             print(line)
         if panel:
@@ -784,6 +813,10 @@ def menu(panel=False):
         cmd = opts[k][:]
         if k in ("p", "l"):
             cmd.append(input("small/balanced/fast: " if k == "p" else "warn/info/debug/error: "))
+        elif k == "u":
+            ver = input("版本号（直接回车=最新版，最低 0.4.15，如 0.5.2 或 0.4.15）: ").strip()
+            if ver:
+                cmd.append(ver)
         if (B / cmd[0]).exists():
             run(B / cmd[0], *cmd[1:], check=False, timeout=None)
         else:
@@ -799,7 +832,8 @@ def manage(s, args):
         guard(s)
         if cmd == "check-update":
             return check_shadowquic_update()
-        return update_shadowquic()
+        require(len(args) <= 2, "用法: switch-quic update [版本号]（留空为最新版，最低 0.4.15）", 2)
+        return update_shadowquic(args[1] if len(args) == 2 else None)
     guard(s)
     if cmd == "log":
         return run(
@@ -853,7 +887,7 @@ def manage(s, args):
     else:
         require(
             False,
-            "switch-quic direct|socks|hybrid|start|stop|restart|status|log|health|passwd|credentials|profile|level|edit|check-update|update",
+            "switch-quic direct|socks|hybrid|start|stop|restart|status|log|health|passwd|credentials|profile|level|edit|check-update|update [版本号]",
             2,
         )
     return transact(s, update(cmd, value))
@@ -903,6 +937,10 @@ def main(action, *args):
         reset_actions = {'force': 'all', 'force-warp': 'warp', 'force-quic': 'quic'}
         reset = action in reset_actions
         action = reset_actions.get(action, action)
+        require(len(args) <= 1 or action not in ("quic", "all"), "版本号参数仅用于 quic", 2)
+        if args and action in ("quic", "all"):
+            require(action == "quic", "all 动作不支持位置版本参数，请用 SHADOWQUIC_VERSION 环境变量", 2)
+            os.environ["SHADOWQUIC_VERSION"] = norm_sq_ver(args[0])
         services = {"all": [WG, SQ], "warp": [WG], "quic": [SQ]}[action]
         for s in services:
             guard(s, True)

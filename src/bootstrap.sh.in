@@ -52,7 +52,7 @@ case "$ACTION" in
         ;;
     remove|uninstall) ;;
     force|force-warp|force-quic) ;;
-    *) echo '用法: all|warp|quic|force|force-warp|force-quic|remove|singbox-install' >&2; exit 2 ;;
+    *) echo '用法: all|warp|quic [版本号]|force|force-warp|force-quic|remove|singbox-install' >&2; exit 2 ;;
 esac
 [ "$(id -u)" = 0 ] || { echo '需要 root' >&2; exit 1; }
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -76,7 +76,7 @@ if [ "$ACTION" != remove ] && [ "$ACTION" != uninstall ] && command -v crontab >
         fi
     fi
 fi
-python3 -I "$TMPDIR/manager.py" "$ACTION"
+python3 -I "$TMPDIR/manager.py" "$ACTION" ${2:+"$2"}
 case "$ACTION" in remove|uninstall) exit 0;; esac
 setup_sb_switches() {
     # sing-box 开关脚本
