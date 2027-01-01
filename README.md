@@ -2,18 +2,25 @@
 
 <a id="top"></a>
 
-# 🚀 warp-go + ShadowQuic + sing-box
+<h1>🚀 warp-go + ShadowQuic + sing-box</h1>
 
-Alpine Linux x86_64 一键部署与管理脚本 · OpenRC 自启 · 支持 ShadowQuic 指定版本升降级
+<p><b>Alpine Linux x86_64 上的 WARP、ShadowQuic 与 sing-box 一键部署管理脚本</b></p>
 
-[安装](#install) · [ShadowQuic 版本管理](#sqver) · [ShadowQuic 管理](#manage) · [WARP 管理](#warp) · [sing-box](#singbox) · [排错](#exit6)
+<p>一套装完 · OpenRC 自启 · 崩溃保活 · 命令行 + 交互面板双管理 · 支持 ShadowQuic 指定版本升降级</p>
+
+[![Platform](https://img.shields.io/badge/platform-Alpine%20x86__64-0d597f?style=for-the-badge&logo=alpine-linux)](#install)
+[![WARP](https://img.shields.io/badge/egress-Cloudflare%20WARP-f38020?style=for-the-badge)](https://www.cloudflare.com/products/warp/)
+[![ShadowQuic](https://img.shields.io/badge/QUIC-ShadowQuic-8a2be2?style=for-the-badge)](https://github.com/spongebob888/shadowquic)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
+
+[安装](#install) · [版本升降级](#sqver) · [ShadowQuic 管理](#manage) · [WARP 管理](#warp) · [sing-box](#singbox) · [排错](#exit6) · [客户端](#offline)
 
 </div>
 
 > 适用环境：Alpine Linux x86_64，已运行 OpenRC，使用 `root` 登录。升级/降级 ShadowQuic 会短暂重启服务，请先保留独立 SSH 连接。
 
 <a id="install"></a>
-## 一、安装（放最前，直接复制）
+## ⚡ 安装（常用命令放最前）
 
 ### 1. 完整安装 / 覆盖更新（WARP + ShadowQuic）
 
@@ -48,7 +55,7 @@ cd /root && SHADOWQUIC_VERSION=$(/usr/local/bin/shadowquic -V | awk '{print $2}'
 <sub>先执行第一节第 1 步保存最新安装器（或在已保存安装器后直接运行）；将本机当前版本写回，只同步新版管理脚本而不改变 ShadowQuic 版本。</sub>
 
 <a id="sqver"></a>
-## 二、ShadowQuic 版本升降级（只需填版本号）
+## 🔄 ShadowQuic 版本升降级
 
 支持 **0.4.15 及以上任意版本**（0.4.x / 0.5.x / 更高版本均可），自动查询上游官方 SHA-256 并校验；**保留现有配置、端口、模式和凭据**，失败自动回滚。
 
@@ -99,7 +106,7 @@ sh /root/install-warp-alpine.sh force-quic
 <sub>重建三份配置、重置端口为 UDP 1443、模式为 direct，凭据会重新生成（需同步修改客户端）。</sub>
 
 <a id="manage"></a>
-## 三、ShadowQuic 日常管理命令
+## 🧰 ShadowQuic 管理命令
 
 ### 1. 交互菜单
 
@@ -202,7 +209,7 @@ switch-quic edit
 <sub>编辑当前模式配置的临时副本，校验通过后再替换并重启。</sub>
 
 <a id="warp"></a>
-## 四、WARP 管理命令
+## 🌐 WARP 管理命令
 
 ```sh
 warp-manager
@@ -223,7 +230,7 @@ warpctl restart
 <sub>重启 WARP 服务（ShadowQuic 不受影响）。</sub>
 
 <a id="singbox"></a>
-## 五、sing-box（可选模块）
+## 🧩 sing-box（可选模块）
 
 只有执行过 `all` 或 `force` 才会写入以下管理命令。
 
@@ -294,7 +301,7 @@ sh /root/install-warp-alpine.sh singbox-remove
 <sub>删除 sing-box 程序与自启项，保留 /etc/sing-box/ 下的配置、证书和备份。</sub>
 
 <a id="offline"></a>
-## 六、版本规则与回滚说明
+## 📦 版本规则与回滚
 
 - **默认版本**：全新安装固定 `ShadowQuic 0.4.15` x86_64 musl（内置哈希）与 `warp v1`；已有安装执行普通 `quic` 覆盖时自动升级到上游最新版，若本机已不低于最新版或暂时查不到上游则保留本机版本。
 - **手动升降级**：`switch-quic update <版本号>` 最低接受 `0.4.15`、不设上限；官方 Release 有对应 `shadowquic-x86_64-linux-musl` 资产且提供官方 SHA-256 才会安装。
@@ -303,7 +310,7 @@ sh /root/install-warp-alpine.sh singbox-remove
 - **客户端配置要点**：协议 ShadowQuic（UDP），默认端口 `1443`，SNI / server-name 为 `www.bing.com`，alpn `h3`；公网/NAT 需放行或映射 **UDP** 端口。客户端二进制请到 [shadowquic releases](https://github.com/spongebob888/shadowquic/releases) 下载与服务端对应的版本。
 
 <a id="exit6"></a>
-## 七、常见报错速查
+## 🛠️ 排错速查
 
 | 退出码 | 含义与处理 |
 |---|---|
@@ -315,7 +322,7 @@ sh /root/install-warp-alpine.sh singbox-remove
 | 7 | 管理锁忙：另一个安装/更新任务正在运行，稍等重试 |
 | 8 | 磁盘空间不足或备份恢复异常：检查磁盘与 `/var/lib/warp-alpine/` |
 
-## 八、卸载
+## 🗑️ 卸载
 
 ```sh
 sh /root/install-warp-alpine.sh remove
@@ -324,7 +331,7 @@ sh /root/install-warp-alpine.sh remove
 <sub>停止并移除受管理的 WARP 和 ShadowQuic 程序及服务；保留配置、备份和日志。</sub>
 
 <a id="test"></a>
-## 九、源码、测试与说明
+## 📚 源码、测试与致谢
 
 - 修改源码（`src/bootstrap.sh.in`、`src/manager.py`、`src/singbox.py`）后执行：
 
@@ -342,10 +349,19 @@ python3 build.py --check && python3 tests/test.py
 
 - 更多下载排错见 [OFFLINE-DOWNLOAD.md](OFFLINE-DOWNLOAD.md)。
 - 相关项目：[suoha-plus](https://github.com/zhangweixy666/suoha-plus) · [-singbox1.3.x-vless-anytls](https://github.com/zhangweixy666/-singbox1.3.x-vless-anytls) · [dns-setup](https://github.com/zhangweixy666/dns-setup)
-- 许可：MIT（© 2026 zhangweixy666）· 仅供学习研究及在自有/获授权服务器上使用。
+### 🙏 致谢与许可
+
+[![ShadowQuic](https://img.shields.io/badge/ShadowQuic-spongebob888-blueviolet)](https://github.com/spongebob888/shadowquic)
+[![sing-box](https://img.shields.io/badge/sing--box-SagerNet-orange)](https://github.com/SagerNet/sing-box)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+- **许可**：MIT（© 2026 zhangweixy666）· 仅供学习研究及在自有/获授权服务器上使用。
+- 运行时下载的第三方组件（ShadowQuic、sing-box、Cloudflare WARP）分别受其自身许可证约束。
 
 <div align="center">
 
 **[⬆ 回到顶部](#top)**
+
+Made with 🚀 by [zhangweixy666](https://github.com/zhangweixy666)
 
 </div>
