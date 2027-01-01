@@ -457,6 +457,17 @@ class Test(unittest.TestCase):
                 else:
                     self.assertFalse(ran.exists())
 
+    def test_bootstrap_no_empty_version_arg(self):
+        # Simulate the exact shell invocation lines with 1 arg vs 2 args.
+        s = script.read_text()
+        self.assertIn('SQ_TARGET_VER="${2:-}"', s)
+        self.assertIn('python3 -I "$TMPDIR/manager.py" "$ACTION" "$SQ_TARGET_VER"', s)
+        snippet = 'ORIG_ARGC="$#"; SQ_TARGET_VER="${2:-}"; set -- python3 py3-yaml; if [ "$ORIG_ARGC" -ge 2 ] && [ -n "$SQ_TARGET_VER" ]; then printf "[%s]" "$SQ_TARGET_VER"; else printf "none"; fi'
+        r1 = subprocess.run(['sh', '-c', snippet, 'script.sh', 'quic'], capture_output=True, text=True, check=True)
+        self.assertEqual(r1.stdout, 'none')
+        r2 = subprocess.run(['sh', '-c', snippet, 'script.sh', 'quic', '0.5.2'], capture_output=True, text=True, check=True)
+        self.assertEqual(r2.stdout, '[0.5.2]')
+
     def test_shell(self):
         a = self.a
         subprocess.run(["sh", "-n", script], check=True)

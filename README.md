@@ -18,7 +18,7 @@ Alpine Linux x86_64 一键部署与管理脚本 · OpenRC 自启 · 支持 Shado
 ### 1. 完整安装 / 覆盖更新（WARP + ShadowQuic）
 
 ```sh
-(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "073e27ca57bc5a2f52457c8844ed49bbc4733dfb00144a4b9057f1c2efe6e25c  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
+(set -e; cd /root; f=$(mktemp ./warp.XXXXXX); trap 'rm -f "$f"' EXIT; wget -T 30 -O "$f" https://raw.githubusercontent.com/zhangweixy666/warp-/main/install-warp-alpine.sh; echo "dbdf77e7063bc4079c3aef6c92d115ae7596bcebc457ad6f1d485cf051b3b698  $f" | sha256sum -c -; sh -n "$f"; mv -f "$f" install-warp-alpine.sh; sh ./install-warp-alpine.sh all)
 ```
 
 <sub>下载安装器并校验官方 SHA-256 后执行 all：全新安装，或已有服务普通覆盖（自动升级 ShadowQuic 到上游最新版、不降级，保留现有配置）。</sub>

@@ -23,6 +23,8 @@ if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
 fi
 echo "[✓] 系统: Alpine Linux x86_64"
 
+ORIG_ARGC="$#"
+SQ_TARGET_VER="${2:-}"
 ACTION="${1:-install}"
 case "$ACTION" in
     install)
@@ -1038,7 +1040,11 @@ if [ "$ACTION" != remove ] && [ "$ACTION" != uninstall ] && command -v crontab >
         fi
     fi
 fi
-python3 -I "$TMPDIR/manager.py" "$ACTION" ${2:+"$2"}
+if [ "$ORIG_ARGC" -ge 2 ] && [ -n "$SQ_TARGET_VER" ]; then
+    python3 -I "$TMPDIR/manager.py" "$ACTION" "$SQ_TARGET_VER"
+else
+    python3 -I "$TMPDIR/manager.py" "$ACTION"
+fi
 case "$ACTION" in remove|uninstall) exit 0;; esac
 setup_sb_switches() {
     # sing-box 开关脚本
